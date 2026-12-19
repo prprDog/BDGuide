@@ -18,7 +18,8 @@ class RecOCR:
             return False
         try:
             from rapidocr_onnxruntime import RapidOCR  # 延迟导入
-            self._engine = RapidOCR()
+            # 识别模型只跑单行小图：2 线程比默认（全部核心）更快且几乎不抢 CPU（实测 ~60ms vs 160-250ms）
+            self._engine = RapidOCR(intra_op_num_threads=2)
             return True
         except Exception:
             self._init_failed = True

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -25,8 +26,15 @@ DIB_RGB_COLORS = 0
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 
+_dpi_aware_set = False
+
+
 def set_dpi_aware() -> None:
-    """让本进程拿到物理像素坐标（避免系统缩放导致坐标不一致）。"""
+    """让本进程拿到物理像素坐标（避免系统缩放导致坐标不一致）。只需设置一次。"""
+    global _dpi_aware_set
+    if _dpi_aware_set:
+        return
+    _dpi_aware_set = True
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PER_MONITOR_AWARE_V2
     except Exception:
@@ -84,14 +92,23 @@ def _process_exe_name(pid: int) -> str:
     return ""
 
 
-def describe_window(hwnd: int) -> Optional[WindowInfo]:
+def describe_window(hwnd: int, *, exe_name: Optional[str] = None) -> Optional[WindowInfo]:
+    """读取窗口信息。
+
+    exe_name 传入已知的进程可执行文件名时会跳过 OpenProcess 查询（高频轮询用，开销极小）；
+    不传则实时查询进程名（枚举/首次查找用）。
+    """
     if not u.IsWindow(hwnd):
         return None
     pid = wt.DWORD()
     u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     n = u.GetWindowTextLengthW(hwnd)
-    tbuf = ctypes.create_unicode_buffer(n + 1)
-    u.GetWindowTextW(hwnd, tbuf, n + 1)
+    if n > 0:
+        tbuf = ctypes.create_unicode_buffer(n + 1)
+        u.GetWindowTextW(hwnd, tbuf, n + 1)
+        title = tbuf.value
+    else:
+        title = ""
 
     wr = wt.RECT()
     u.GetWindowRect(hwnd, ctypes.byref(wr))
@@ -103,8 +120,8 @@ def describe_window(hwnd: int) -> Optional[WindowInfo]:
     return WindowInfo(
         hwnd=int(hwnd),
         pid=int(pid.value),
-        title=tbuf.value,
-        exe_name=_process_exe_name(pid.value),
+        title=title,
+        exe_name=exe_name if exe_name is not None else _process_exe_name(pid.value),
         win_left=wr.left, win_top=wr.top, win_right=wr.right, win_bottom=wr.bottom,
         client_left=pt.x, client_top=pt.y,
         client_width=cr.right - cr.left, client_height=cr.bottom - cr.top,
@@ -126,17 +143,42 @@ def _enum_windows() -> list[int]:
 
 def is_game_window(info: WindowInfo) -> bool:
     """按进程可执行文件名识别官方 PC 客户端窗口（BrownDust II.exe）。"""
-    if info.client_width < 400 or info.client_height < 300:
+    exe = (info.exe_name or "").lower()
+    if exe not in ("browndust ii.exe", "browndust2.exe"):
         return False
-    exe = info.exe_name.lower()
-    if exe in ("browndust ii.exe", "browndust2.exe"):
-        return True
-    return False
+    if info.minimized:
+        return True  # 最小化时客户区尺寸可能为 0，仍要识别出来才能做隐藏联动
+    return info.client_width >= 400 and info.client_height >= 300
 
 
-def find_game_window() -> Optional[WindowInfo]:
-    """找到棕色尘埃2 官方 PC 客户端主窗口；找不到返回 None。"""
+_game_window_cache: Optional[WindowInfo] = None
+_game_cache_last_enum = 0.0
+_GAME_ENUM_MIN_INTERVAL = 0.4  # 找不到游戏窗口时，全量枚举的最小间隔（秒）
+
+
+def find_game_window(force_refresh: bool = False) -> Optional[WindowInfo]:
+    """找到棕色尘埃2 官方 PC 客户端主窗口；找不到返回 None。
+
+    高频调用（吸附跟随 / 识别轮询）：命中缓存句柄时只读窗口几何（不枚举所有窗口、
+    不逐个 OpenProcess 查进程名）；句柄失效或找不到时才做全量枚举，且失败时限流重试。
+    """
+    global _game_window_cache, _game_cache_last_enum
     set_dpi_aware()
+    cached = _game_window_cache
+    if not force_refresh and cached is not None:
+        if u.IsWindow(cached.hwnd) and u.IsWindowVisible(cached.hwnd):
+            info = describe_window(cached.hwnd, exe_name=cached.exe_name)
+            if info is not None and info.pid == cached.pid and is_game_window(info):
+                _game_window_cache = info
+                return info
+        _game_window_cache = None
+
+    now = time.time()
+    if not force_refresh and _game_cache_last_enum and \
+            (now - _game_cache_last_enum) < _GAME_ENUM_MIN_INTERVAL:
+        return None
+    _game_cache_last_enum = now
+
     best: Optional[WindowInfo] = None
     for hwnd in _enum_windows():
         if not u.IsWindowVisible(hwnd):
@@ -146,6 +188,7 @@ def find_game_window() -> Optional[WindowInfo]:
             continue
         if best is None or info.client_width * info.client_height > best.client_width * best.client_height:
             best = info
+    _game_window_cache = best
     return best
 
 

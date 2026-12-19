@@ -230,10 +230,12 @@ class GuideWindow(QWidget):
         # 后台：启动时检查攻略更新（同时增量检查角色图鉴）
         self._start_refresh(full=False)
 
-        # 停靠定时器
+        # 停靠跟随定时器：~60Hz 精密定时；每次只读缓存游戏窗口句柄的几何（微秒级开销），
+        # 拖动游戏窗口时指南窗口能平滑紧跟（原先 120ms 轮询 + 每次全量枚举窗口会明显台阶感）
         self._dock_timer = QTimer(self)
+        self._dock_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._dock_timer.timeout.connect(self._tick_dock)
-        self._dock_timer.start(120)
+        self._dock_timer.start(16)
         if not self.docked and self._free_pos is not None:
             self.move(*self._free_pos)
 

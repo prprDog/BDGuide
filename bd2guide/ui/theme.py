@@ -263,4 +263,48 @@ QLabel#placeholder {{
     font-size: 13px;
     color: {MUTED};
 }}
+QLabel#orderBadge {{
+    background-color: {ACCENT};
+    color: #231707;
+    border-radius: 11px;
+    font-size: 12px;
+    font-weight: 800;
+}}
+QFrame#orderRow {{
+    background-color: #141d2c;
+    border: 1px solid #22324b;
+    border-radius: 6px;
+}}
+QFrame#burstChipBox {{
+    background-color: #4a2f16;
+    border-radius: 4px;
+}}
+QLabel#chipBurstText {{
+    color: #ffbe6b;
+    font-size: 12px;
+    font-weight: 700;
+}}
+QFrame#spChipBox {{
+    background-color: #173a44;
+    border-radius: 4px;
+}}
+QLabel#chipSpText {{
+    color: #7fe0ee;
+    font-size: 12px;
+    font-weight: 600;
+}}
+QLabel#stripArrow {{
+    color: #6f86a6;
+    font-size: 16px;
+    font-weight: 700;
+}}
+QFrame#legendBox {{
+    background-color: #121a27;
+    border: 1px solid {BORDER};
+    border-radius: 6px;
+}}
+QLabel#legendText {{
+    color: {MUTED};
+    font-size: 11px;
+}}
 """

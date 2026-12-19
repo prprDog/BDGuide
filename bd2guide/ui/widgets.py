@@ -15,8 +15,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..model import RoundInfo, action_label
-from . import theme
+from ..model import OrderItem, RoundInfo, action_label
+from . import art, theme
 
 
 class FlowLayout(QLayout):
@@ -108,6 +108,7 @@ class BoardWidget(QWidget):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._round: Optional[RoundInfo] = None
+        self._icon_mode = True
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setMinimumHeight(self.COL_GUTTER + self.ROWS * self.CELL_H
                               + (self.ROWS - 1) * self.GAP + 4)
@@ -115,6 +116,12 @@ class BoardWidget(QWidget):
     def set_round(self, round_info: Optional[RoundInfo]) -> None:
         self._round = round_info
         self.update()
+
+    def set_icon_mode(self, on: bool) -> None:
+        on = bool(on)
+        if on != self._icon_mode:
+            self._icon_mode = on
+            self.update()
 
     def hasHeightForWidth(self) -> bool:  # noqa: N802
         return False
@@ -161,7 +168,60 @@ class BoardWidget(QWidget):
                     p.setBrush(QBrush(QColor("#121a27")))
                     p.drawRoundedRect(rect, 6, 6)
                     continue
-                self._paint_cell(p, rect, cell)
+                if self._icon_mode:
+                    self._paint_cell_icon(p, rect, cell)
+                else:
+                    self._paint_cell(p, rect, cell)
+
+    def _paint_cell_icon(self, p: QPainter, rect: QRectF, cell) -> None:
+        """图例模式：头像 + 行动顺序角标 + 操作图标角标 + 名字。"""
+        x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+        dead = cell.action_type == "dead"
+        p.setPen(QPen(QColor("#3a4f72"), 1))
+        p.setBrush(QBrush(QColor("#1a2539")))
+        p.drawRoundedRect(rect, 7, 7)
+
+        # 头像（居中偏上）
+        av = int(min(w - 8, 52))
+        ax = x + (w - av) / 2.0
+        ay = y + 3.0
+        src = art.ICONS.pixmap(cell.avatar_url)
+        p.drawPixmap(int(round(ax)), int(round(ay)),
+                     art.rounded_avatar(src, av, 9, cell.name, dim=dead))
+
+        # 名字（底部居中，自动缩字号）
+        name_w = max(10, int(w - 6))
+        size = 11
+        nf = QFont(self.font())
+        while size > 8:
+            nf.setPixelSize(size)
+            nf.setBold(True)
+            if QFontMetrics(nf).horizontalAdvance(cell.name) <= name_w:
+                break
+            size -= 1
+        nf.setPixelSize(size)
+        nf.setBold(True)
+        p.setFont(nf)
+        fm = QFontMetrics(nf)
+        p.setPen(QPen(QColor(theme.DIM if dead else theme.TEXT)))
+        p.drawText(QRectF(x + 3, y + h - 17, w - 6, 14),
+                   int(Qt.AlignmentFlag.AlignCenter),
+                   _elide(fm, cell.name, name_w))
+
+        # 操作类型徽章（头像右下角）
+        badge_size = 24 if w >= 86 else 22
+        badge = art.action_pixmap(cell.action_type, badge_size,
+                                  cell.skill_icon_url, cell.repel_url)
+        bx = ax + av - badge_size + 6
+        by = ay + av - badge_size + 6
+        bx = min(bx, x + w - badge_size - 1)
+        by = max(y + 1, min(by, y + h - badge_size - 1))
+        p.drawPixmap(int(round(bx)), int(round(by)), badge)
+
+        # 行动顺序徽章（左上角）
+        if cell.order:
+            ob = art.order_badge_pixmap(cell.order, 18)
+            p.drawPixmap(int(round(x + 1)), int(round(y + 1)), ob)
 
     def _paint_cell(self, p: QPainter, rect: QRectF, cell) -> None:
         # 底板
@@ -249,7 +309,8 @@ class BoardWidget(QWidget):
 class HintCard(QFrame):
     """一条按回合的要点（原文 + 结构化爆发/SP 提示）。"""
 
-    def __init__(self, hint, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, hint, parent: Optional[QWidget] = None, *,
+                 icon_mode: bool = False, round_info: Optional[RoundInfo] = None) -> None:
         super().__init__(parent)
         self.setObjectName("hintCard")
         lay = QVBoxLayout(self)
@@ -260,6 +321,67 @@ class HintCard(QFrame):
         text.setObjectName("hintText")
         text.setWordWrap(True)
         lay.addWidget(text)
+
+        avatar_by_name: dict[str, str] = {}
+        if round_info is not None:
+            for item in round_info.order:
+                avatar_by_name.setdefault(item.name, item.avatar_url)
+
+        if icon_mode:
+            boxes: list[QWidget] = []
+            for b in hint.bursts:
+                who = b.who or b.who_alias
+                pos = f"（{b.position}号位）" if b.position else ""
+                level = f"Lv.{b.level}" if b.level is not None else ""
+                box = QFrame()
+                box.setObjectName("burstChipBox")
+                bl = QHBoxLayout(box)
+                bl.setContentsMargins(6, 2, 8, 2)
+                bl.setSpacing(4)
+                ic = QLabel()
+                ic.setPixmap(art.burst_pixmap(14))
+                ic.setFixedSize(14, 16)
+                ic.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                bl.addWidget(ic)
+                if level:
+                    lv = QLabel(level)
+                    lv.setObjectName("chipBurstText")
+                    bl.addWidget(lv)
+                if b.who:
+                    av_url = avatar_by_name.get(b.who, "")
+                    av = QLabel()
+                    av.setPixmap(art.rounded_avatar(art.ICONS.pixmap(av_url), 18, 5, b.who))
+                    av.setFixedSize(18, 18)
+                    bl.addWidget(av)
+                name_lbl = QLabel(f"{who}{pos}")
+                name_lbl.setObjectName("chipBurstText")
+                bl.addWidget(name_lbl)
+                boxes.append(box)
+            if hint.sp_left is not None:
+                box = QFrame()
+                box.setObjectName("spChipBox")
+                bl = QHBoxLayout(box)
+                bl.setContentsMargins(6, 2, 8, 2)
+                bl.setSpacing(4)
+                ic = QLabel()
+                ic.setPixmap(art.sp_pixmap(14))
+                ic.setFixedSize(14, 16)
+                ic.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                bl.addWidget(ic)
+                sp_lbl = QLabel(f"剩余 SP {hint.sp_left}")
+                sp_lbl.setObjectName("chipSpText")
+                bl.addWidget(sp_lbl)
+                boxes.append(box)
+            if boxes:
+                flow_host = QWidget()
+                flow = FlowLayout(flow_host, margin=0, h_spacing=6, v_spacing=5)
+                sp = flow_host.sizePolicy()
+                sp.setHeightForWidth(True)
+                flow_host.setSizePolicy(sp)
+                for box in boxes:
+                    flow.addWidget(box)
+                lay.addWidget(flow_host)
+            return
 
         chips: list[QLabel] = []
         for b in hint.bursts:
@@ -281,3 +403,125 @@ class HintCard(QFrame):
                 row.addWidget(chip)
             row.addStretch(1)
             lay.addLayout(row)
+
+
+class ActionChip(QWidget):
+    """横向行动条里的单个角色：头像 + 行动顺序角标 + 操作图标 + 名字 + 操作简称。"""
+
+    W, H = 60, 80
+
+    def __init__(self, item: OrderItem, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.item = item
+        self.setFixedSize(self.W, self.H)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        it = self.item
+        dead = it.action_type == "dead"
+        av = 44
+        ax, ay = (self.W - av) // 2, 0
+        p.drawPixmap(ax, ay, art.rounded_avatar(art.ICONS.pixmap(it.avatar_url), av, 10, it.name, dim=dead))
+        # 操作徽章
+        badge = art.action_pixmap(it.action_type, 24, it.skill_icon_url, it.repel_url)
+        p.drawPixmap(ax + av - 18, ay + av - 18, badge)
+        # 行动顺序
+        ob = art.order_badge_pixmap(it.order, 18)
+        p.drawPixmap(ax - 3, ay - 3, ob)
+        # 名字
+        name_w = self.W - 2
+        size = 11
+        nf = QFont(self.font())
+        while size > 8:
+            nf.setPixelSize(size)
+            nf.setBold(True)
+            if QFontMetrics(nf).horizontalAdvance(it.name) <= name_w:
+                break
+            size -= 1
+        nf.setPixelSize(size)
+        nf.setBold(True)
+        p.setFont(nf)
+        fm = QFontMetrics(nf)
+        p.setPen(QPen(QColor(theme.DIM if dead else theme.TEXT)))
+        p.drawText(QRectF(0, 46, self.W, 15), int(Qt.AlignmentFlag.AlignCenter),
+                   _elide(fm, it.name, name_w))
+        # 操作简称
+        label = action_label(it.action_type)
+        lf = QFont(self.font())
+        lf.setPixelSize(9)
+        lf.setBold(True)
+        p.setFont(lf)
+        color = theme.ACTION_COLORS.get(it.action_type, theme.MUTED)
+        p.setPen(QPen(QColor(color)))
+        p.drawText(QRectF(0, 62, self.W, 14), int(Qt.AlignmentFlag.AlignCenter),
+                   _elide(QFontMetrics(lf), label, name_w))
+
+
+class OrderRow(QFrame):
+    """图例模式下的行动顺序明细行：号位 + 头像 + 操作图标 + 名字/技能/坐标。"""
+
+    def __init__(self, item: OrderItem, cell=None, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("orderRow")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 5, 8, 5)
+        lay.setSpacing(7)
+
+        badge = QLabel(str(item.order))
+        badge.setObjectName("orderBadge")
+        badge.setFixedSize(22, 22)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        dead = item.action_type == "dead"
+        av = QLabel()
+        av.setFixedSize(34, 34)
+        av.setPixmap(art.rounded_avatar(art.ICONS.pixmap(item.avatar_url), 34, 8, item.name, dim=dead))
+        lay.addWidget(av, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        act = QLabel()
+        act.setFixedSize(26, 26)
+        act.setPixmap(art.action_pixmap(item.action_type, 26, item.skill_icon_url, item.repel_url))
+        lay.addWidget(act, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(1)
+        color = theme.ACTION_COLORS.get(item.action_type, theme.MUTED)
+        line1 = (
+            f"<span style='color:{theme.TEXT}; font-size:13px; font-weight:700;'>{_html(item.name)}</span>&nbsp;"
+            f"<span style='color:{color}; font-size:12px; font-weight:700;'>{_html(action_label(item.action_type))}</span>"
+        )
+        if item.skill:
+            line1 += f"<span style='color:#a9bdd8; font-size:12px;'> · {_html(item.skill)}</span>"
+        l1 = QLabel(line1)
+        l1.setObjectName("orderLabel")
+        l1.setWordWrap(True)
+        l1.setTextFormat(Qt.TextFormat.RichText)
+        col.addWidget(l1)
+
+        meta = []
+        if cell is not None:
+            meta.append(f"坐标 第{cell.row}行·第{cell.col}列")
+        if item.kind == "pet":
+            meta.append("召唤物")
+        elif item.skin:
+            meta.append(f"服装「{item.skin}」")
+        if cell is not None and cell.sp > 0:
+            meta.append(f"SP {cell.sp}")
+        if cell is not None and cell.cd > 0:
+            meta.append(f"CD {cell.cd}")
+        l2 = QLabel(f"<span style='color:{theme.MUTED}; font-size:11px;'>{_html(' ｜ '.join(meta))}</span>")
+        l2.setObjectName("orderLabel")
+        l2.setWordWrap(True)
+        l2.setTextFormat(Qt.TextFormat.RichText)
+        col.addWidget(l2)
+        lay.addLayout(col, 1)
+
+
+def _html(text) -> str:
+    import html
+    return html.escape(str(text or ""))

@@ -6,6 +6,7 @@ data/raw/
 data/guide_cache.json
 data/guide_raw.json
 data/ui_state.json
+data/icons/
 samples/*.png
 samples/*.jpg
 samples/ui/

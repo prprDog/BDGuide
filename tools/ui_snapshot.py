@@ -63,43 +63,83 @@ def main() -> int:
         win._sync_controls()
         win._update_status()
 
+    def set_mode(icon: bool) -> None:
+        win.icon_mode = icon
+        win._update_mode_btn()
+        win.board.set_icon_mode(icon)
+        win._refresh_card()
+
+    def set_tracker(phase: str, stage, turn) -> None:
+        win.state.phase = phase
+        win.state.stage = stage
+        win.state.turn = turn
+        win.state.last_turn = turn
+        win._update_status()
+
+    # ---------------- 图例模式（默认） ----------------
+    set_mode(True)
+
+    show_state(1, 1)
+    set_tracker("planning", 1, 1)
+    snap("icon_stage1_turn1")
+
     show_state(2, 3)
-    win.state.phase = "planning"
-    win.state.stage = 2
-    win.state.turn = 3
-    snap("stage2_turn3_bursts")
+    set_tracker("planning", 2, 3)
+    snap("icon_stage2_turn3_bursts")
+
+    # 完整长图：检查本回合要点 + 图例说明
+    win.resize(args.width, 1250)
+    app.processEvents()
+    show_state(2, 3)
+    set_tracker("planning", 2, 3)
+    snap("icon_stage2_turn3_tall")
+    show_state(5, 1)
+    set_tracker("planning", 5, 1)
+    snap("icon_stage5_turn1_tall")
+    win.resize(args.width, win.HEIGHT)
+    app.processEvents()
 
     show_state(5, 1)
-    win.state.phase = "planning"
-    win.state.stage = 5
-    win.state.turn = 1
-    snap("stage5_turn1_burst_sp")
+    set_tracker("planning", 5, 1)
+    snap("icon_stage5_turn1_burst_sp")
 
     show_state(5, None)
-    win.state.phase = "stage_list"
-    snap("stage5_overview")
+    set_tracker("stage_list", 5, None)
+    snap("icon_stage5_overview")
 
     show_state(9, 3)
-    win.state.phase = "planning"
-    win.state.stage = 9
-    win.state.turn = 3
-    snap("stage9_turn3")
+    set_tracker("planning", 9, 3)
+    snap("icon_stage9_turn3")
 
     show_state(5, 1, manual=True)
-    win.state.phase = "planning"
-    win.state.stage = 5
-    win.state.turn = 1
-    snap("manual_mode")
+    set_tracker("planning", 5, 1)
+    snap("icon_manual_mode")
 
     win.manual = False
     win.manual_bar.setVisible(False)
     win.display_stage = 5
     win.display_turn = None
-    win.state.phase = "planning"
-    win.state.stage = None
-    win.state.turn = 2
-    win._update_status()
+    set_tracker("planning", None, 2)
     snap("unknown_stage_status")
+
+    # ---------------- 窄宽度 330（贴左侧收窄时） ----------------
+    win.resize(330, win.HEIGHT)
+    app.processEvents()
+    show_state(5, 1)
+    set_tracker("planning", 5, 1)
+    snap("icon_stage5_turn1_w330")
+
+    # ---------------- 文字模式 ----------------
+    win.resize(args.width, win.HEIGHT)
+    app.processEvents()
+    set_mode(False)
+    show_state(2, 3)
+    set_tracker("planning", 2, 3)
+    snap("text_stage2_turn3_bursts")
+
+    show_state(5, 1)
+    set_tracker("planning", 5, 1)
+    snap("text_stage5_turn1_burst_sp")
 
     # 离线截图不要污染正式运行时的窗口状态文件
     win._save_ui_state = lambda: None

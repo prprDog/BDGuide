@@ -5,13 +5,14 @@ import json
 from pathlib import Path
 from typing import Any, Optional
 
-from .model import Guide
+from .model import SCHEMA_VERSION, Guide
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
 CACHE_FILE = DATA_DIR / "guide_cache.json"
 RAW_FILE = DATA_DIR / "guide_raw.json"
 ALIASES_FILE = DATA_DIR / "aliases.json"
+ICONS_DIR = DATA_DIR / "icons"
 SAMPLES_DIR = PROJECT_ROOT / "samples"
 
 DEFAULT_ALIASES: dict[str, Any] = {
@@ -36,6 +37,8 @@ def load_guide() -> Optional[Guide]:
         return None
     try:
         data = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+        if int(data.get("schema", 1)) < SCHEMA_VERSION:
+            return None  # 旧版缓存（缺少图标 URL 等字段），触发重新抓取
         guide = Guide.from_dict(data)
         if not guide.stages:
             return None

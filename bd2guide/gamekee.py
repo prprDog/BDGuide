@@ -280,6 +280,9 @@ def build_stage(meta: dict, temp_data: dict, aliases: Optional[dict] = None) -> 
                 cell.action_type = str(p.get("actionType") or "")
                 cell.sp = _to_int(strengthen.get("sp"))
                 cell.cd = _to_int(strengthen.get("cd"))
+                cell.avatar_url = str(skin.get("icon") or p.get("cover_url") or p.get("icon_1") or p.get("icon") or "")
+                cell.skill_icon_url = str(skin.get("skill_icon") or "")
+                cell.repel_url = str(skin.get("repel") or "")
             cells.append(cell)
 
         order: list[OrderItem] = []
@@ -294,6 +297,9 @@ def build_stage(meta: dict, temp_data: dict, aliases: Optional[dict] = None) -> 
                 action_type=str(o.get("actionType") or ""),
                 skin=str(skin.get("name") or ""),
                 skill=str(skin.get("skill_name") or ""),
+                avatar_url=str(skin.get("icon") or o.get("cover_url") or o.get("icon_1") or o.get("icon") or ""),
+                skill_icon_url=str(skin.get("skill_icon") or ""),
+                repel_url=str(skin.get("repel") or ""),
             ))
 
         # 行动顺序 → 棋盘格子

@@ -5,6 +5,8 @@ import datetime as _dt
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
+SCHEMA_VERSION = 2  # 缓存结构版本：2 起带图标 URL（avatar_url / skill_icon_url / repel_url）
+
 ACTION_LABELS = {
     "skills": "技能",
     "damage": "普通攻击",
@@ -37,6 +39,10 @@ class Cell:
     sp: int = 0
     cd: int = 0
     order: int = 0  # 1-based 行动顺序，0 表示未匹配到
+    # gamekee 数据里自带的游戏图标 URL（协议相对，展示时经 icons.fix_image_url 改写）
+    avatar_url: str = ""  # 服装头像 currentSkin.icon
+    skill_icon_url: str = ""  # 技能图标 currentSkin.skill_icon
+    repel_url: str = ""  # 击退图标 currentSkin.repel
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -56,6 +62,9 @@ class OrderItem:
     action_type: str = ""
     skin: str = ""
     skill: str = ""
+    avatar_url: str = ""
+    skill_icon_url: str = ""
+    repel_url: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -277,6 +286,7 @@ class Guide:
     updated_at: int = 0
     version: str = ""
     fetched_at: str = ""
+    schema: int = SCHEMA_VERSION
     season: Season = field(default_factory=Season)
     stages: list[Stage] = field(default_factory=list)
 
@@ -294,6 +304,7 @@ class Guide:
             "updated_at": self.updated_at,
             "version": self.version,
             "fetched_at": self.fetched_at,
+            "schema": self.schema,
             "season": self.season.to_dict(),
             "stages": [s.to_dict() for s in self.stages],
         }
@@ -307,6 +318,7 @@ class Guide:
             updated_at=d.get("updated_at", 0),
             version=d.get("version", ""),
             fetched_at=d.get("fetched_at", ""),
+            schema=d.get("schema", 1),
             season=Season.from_dict(d.get("season", {})),
             stages=[Stage.from_dict(s) for s in d.get("stages", [])],
         )

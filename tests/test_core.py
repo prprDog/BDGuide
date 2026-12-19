@@ -153,12 +153,19 @@ class TestContentParsing(unittest.TestCase):
         pos = [{"type": 0} for _ in range(12)]
         pos[6] = {
             "type": "role", "name": "达丽安", "actionType": "skills",
-            "currentSkin": {"name": "半糖余韵兔女郎", "skill_name": "雪之花"},
+            "currentSkin": {"name": "半糖余韵兔女郎", "skill_name": "雪之花",
+                            "icon": "//cdnimg-v2.gamekee.com/a.png",
+                            "skill_icon": "//cdnimg-v2.gamekee.com/sa.png",
+                            "repel": "//cdnimg-v2.gamekee.com/ra.png"},
             "currentStrengthen": {"name": "满破满潜力", "sp": "6", "cd": "15"},
+            "cover_url": "//cdnimg-v2.gamekee.com/cover.png",
         }
         pos[7] = {
             "type": "role", "name": "威廉明娜", "actionType": "repel",
-            "currentSkin": {"name": "银雪凝光女王", "skill_name": "冰封意志"},
+            "currentSkin": {"name": "银雪凝光女王", "skill_name": "冰封意志",
+                            "icon": "//cdnimg-v2.gamekee.com/b.png",
+                            "skill_icon": "//cdnimg-v2.gamekee.com/sb.png",
+                            "repel": "//cdnimg-v2.gamekee.com/rb.png"},
             "currentStrengthen": {"name": "满破满潜力", "sp": "3", "cd": "5"},
         }
         content = {
@@ -168,16 +175,28 @@ class TestContentParsing(unittest.TestCase):
                 {"extraAdd": 0, "ourPositionData": pos,
                  "ourSortData": [
                      {"name": "威廉明娜", "type": "role", "actionType": "repel",
-                      "currentSkin": {"name": "银雪凝光女王", "skill_name": "冰封意志"}},
+                      "currentSkin": {"name": "银雪凝光女王", "skill_name": "冰封意志",
+                                      "icon": "//cdnimg-v2.gamekee.com/b.png",
+                                      "skill_icon": "//cdnimg-v2.gamekee.com/sb.png",
+                                      "repel": "//cdnimg-v2.gamekee.com/rb.png"}},
                      {"name": "达丽安", "type": "role", "actionType": "skills",
-                      "currentSkin": {"name": "半糖余韵兔女郎", "skill_name": "雪之花"}},
+                      "currentSkin": {"name": "半糖余韵兔女郎", "skill_name": "雪之花",
+                                      "icon": "//cdnimg-v2.gamekee.com/a.png",
+                                      "skill_icon": "//cdnimg-v2.gamekee.com/sa.png",
+                                      "repel": "//cdnimg-v2.gamekee.com/ra.png"}},
                  ], "remark": ""},
                 {"extraAdd": 0, "ourPositionData": pos,
                  "ourSortData": [
                      {"name": "威廉明娜", "type": "role", "actionType": "skills",
-                      "currentSkin": {"name": "银雪凝光女王", "skill_name": "冰封意志"}},
+                      "currentSkin": {"name": "银雪凝光女王", "skill_name": "冰封意志",
+                                      "icon": "//cdnimg-v2.gamekee.com/b.png",
+                                      "skill_icon": "//cdnimg-v2.gamekee.com/sb.png",
+                                      "repel": "//cdnimg-v2.gamekee.com/rb.png"}},
                      {"name": "达丽安", "type": "role", "actionType": "skills",
-                      "currentSkin": {"name": "半糖余韵兔女郎", "skill_name": "雪之花"}},
+                      "currentSkin": {"name": "半糖余韵兔女郎", "skill_name": "雪之花",
+                                      "icon": "//cdnimg-v2.gamekee.com/a.png",
+                                      "skill_icon": "//cdnimg-v2.gamekee.com/sa.png",
+                                      "repel": "//cdnimg-v2.gamekee.com/ra.png"}},
                  ], "remark": ""},
             ],
         }
@@ -192,6 +211,12 @@ class TestContentParsing(unittest.TestCase):
         self.assertEqual(cells[(2, 3)].order, 2)
         self.assertEqual(cells[(2, 4)].name, "威廉明娜")
         self.assertEqual(cells[(2, 4)].order, 1)
+        self.assertEqual(cells[(2, 4)].avatar_url, "//cdnimg-v2.gamekee.com/b.png")
+        self.assertEqual(cells[(2, 4)].skill_icon_url, "//cdnimg-v2.gamekee.com/sb.png")
+        self.assertEqual(cells[(2, 4)].repel_url, "//cdnimg-v2.gamekee.com/rb.png")
+        self.assertEqual(cells[(2, 3)].avatar_url, "//cdnimg-v2.gamekee.com/a.png")
+        self.assertEqual(r1.order[0].avatar_url, "//cdnimg-v2.gamekee.com/b.png")
+        self.assertEqual(r1.order[1].skill_icon_url, "//cdnimg-v2.gamekee.com/sa.png")
         self.assertEqual(cells[(1, 1)].kind, "empty")
         self.assertEqual(r1.order[0].name, "威廉明娜")
         self.assertEqual([o.order for o in r1.order], [1, 2])
@@ -200,6 +225,47 @@ class TestContentParsing(unittest.TestCase):
         self.assertEqual(stage.rounds[1].hints[0].bursts[0].who, "威廉明娜")
         self.assertEqual(stage.rounds[0].hints[0].text, "1回合，不开爆发")
         self.assertEqual(stage.flags, ["不开爆发"])
+
+
+class TestIconsAndSchema(unittest.TestCase):
+    def test_fix_image_url(self):
+        from bd2guide.icons import fix_image_url
+        self.assertEqual(
+            fix_image_url("//cdnimg-v2.gamekee.com/wiki2.0/images/w_256/h_256/1.png"),
+            "https://cdnimg.gamekee.com/wiki2.0/images/w_256/h_256/1.png",
+        )
+        self.assertEqual(fix_image_url(""), "")
+        self.assertEqual(fix_image_url("http://cdnimg-v2.gamekee.com/x.webp"),
+                         "https://cdnimg.gamekee.com/x.webp")
+
+    def test_collect_urls_dedup(self):
+        from bd2guide.icons import collect_urls
+        from bd2guide.model import Cell, Guide, OrderItem, RoundInfo, Stage
+        g = Guide()
+        st = Stage(index=1)
+        r = RoundInfo(turn=1)
+        r.cells = [
+            Cell(row=1, col=1, kind="role", name="A", avatar_url="//a/1.png",
+                 skill_icon_url="//a/2.png", repel_url="//a/3.png"),
+            Cell(row=1, col=2, kind="role", name="B", avatar_url="//a/1.png",
+                 skill_icon_url="//a/4.png"),
+        ]
+        r.order = [OrderItem(order=1, name="A", avatar_url="//a/1.png", skill_icon_url="//a/2.png")]
+        st.rounds = [r]
+        g.stages = [st]
+        urls = collect_urls(g)
+        # //a/1.png 重复出现只保留一次
+        self.assertEqual(urls.count("//a/1.png"), 1)
+        self.assertEqual(len(urls), 4)
+        self.assertEqual(urls[0], "//a/1.png")
+
+    def test_guide_schema_roundtrip(self):
+        from bd2guide.model import SCHEMA_VERSION, Guide
+        g = Guide(content_id=1)
+        d = g.to_dict()
+        self.assertEqual(d["schema"], SCHEMA_VERSION)
+        self.assertEqual(Guide.from_dict(d).schema, SCHEMA_VERSION)
+        self.assertEqual(Guide.from_dict({"schema": 1}).schema, 1)
 
 
 class TestTracker(unittest.TestCase):

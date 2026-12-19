@@ -18,17 +18,25 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
-from .. import gamekee, store
+from .. import gamekee, icons as icon_files, store
 from ..model import Guide, RoundInfo, Stage
 from ..recognition import window as W
 from ..recognition.detector import Detector
 from ..recognition.tracker import Tracker, TrackerState
-from . import render, theme
-from .widgets import BoardWidget, FlowLayout, HintCard
+from . import art, render, theme
+from .widgets import ActionChip, BoardWidget, FlowLayout, HintCard, OrderRow
+
+
+def _enable_hfw(w: QWidget) -> None:
+    """让 QVBoxLayout 里的流式布局宿主按 heightForWidth 正确计算高度。"""
+    sp = w.sizePolicy()
+    sp.setHeightForWidth(True)
+    w.setSizePolicy(sp)
 
 UI_STATE_FILE = store.DATA_DIR / "ui_state.json"
 
@@ -134,6 +142,10 @@ class GuideWindow(QWidget):
         self.display_turn: Optional[int] = None
         self.pinned = True
         self.docked = True
+        self.icon_mode = True  # 图例（图像）模式；False 为文字模式
+        self._legend_open = True
+        self._icon_thread = None
+        self._pending_icon_urls: list[str] = []
         self._dock_side = ""
         self._hidden_for_minimize = False
         self._drag_offset: Optional[QPoint] = None
@@ -156,6 +168,7 @@ class GuideWindow(QWidget):
         self.resize(self.WIDTH_PREF, self.HEIGHT)
 
         self._build_ui()
+        self._update_mode_btn()
         if self.guide is not None:
             self._apply_guide(self.guide, initial=True)
 
@@ -195,6 +208,14 @@ class GuideWindow(QWidget):
         tl.addWidget(dot)
         tl.addWidget(title)
         tl.addStretch(1)
+
+        self.mode_btn = QPushButton("图例")
+        self.mode_btn.setObjectName("iconBtn")
+        self.mode_btn.setCheckable(True)
+        self.mode_btn.setChecked(self.icon_mode)
+        self.mode_btn.setToolTip("图例（图像）模式：头像 + 操作图标；点击切换为文字模式")
+        self.mode_btn.clicked.connect(self._on_mode_clicked)
+        tl.addWidget(self.mode_btn)
 
         self.pin_btn = QPushButton("置顶")
         self.pin_btn.setObjectName("iconBtn")
@@ -269,6 +290,7 @@ class GuideWindow(QWidget):
 
         self.turn_host = QWidget()
         self.turn_flow = FlowLayout(self.turn_host, margin=0, h_spacing=6, v_spacing=6)
+        _enable_hfw(self.turn_host)
         sel_lay.addWidget(self.turn_host)
         root.addWidget(selector)
 
@@ -293,6 +315,7 @@ class GuideWindow(QWidget):
 
         self.flags_host = QWidget()
         self.flags_lay = FlowLayout(self.flags_host, margin=0, h_spacing=5, v_spacing=4)
+        _enable_hfw(self.flags_host)
         cl.addWidget(self.flags_host)
 
         self.card_sub = QLabel("")
@@ -349,6 +372,32 @@ class GuideWindow(QWidget):
         nb.addWidget(self.notes_label)
         cl.addWidget(self.notes_box)
 
+        # 图例说明（仅图例模式 + 回合卡片时显示）
+        self.legend_box = QFrame()
+        self.legend_box.setObjectName("legendBox")
+        lg = QVBoxLayout(self.legend_box)
+        lg.setContentsMargins(8, 5, 8, 6)
+        lg.setSpacing(4)
+        lh = QHBoxLayout()
+        lh.setContentsMargins(0, 0, 0, 0)
+        lh.setSpacing(4)
+        self.legend_title = QLabel("图例说明")
+        self.legend_title.setObjectName("sectionLabel")
+        lh.addWidget(self.legend_title)
+        lh.addStretch(1)
+        self.legend_toggle = QPushButton("收起")
+        self.legend_toggle.setObjectName("linkBtn")
+        self.legend_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.legend_toggle.clicked.connect(self._on_legend_toggle)
+        lh.addWidget(self.legend_toggle)
+        lg.addLayout(lh)
+        self.legend_content = QWidget()
+        self.legend_flow = FlowLayout(self.legend_content, margin=0, h_spacing=10, v_spacing=4)
+        _enable_hfw(self.legend_content)
+        lg.addWidget(self.legend_content)
+        self.legend_box.setVisible(False)
+        cl.addWidget(self.legend_box)
+
         # 占位说明
         self.placeholder = QLabel("")
         self.placeholder.setObjectName("placeholder")
@@ -388,6 +437,8 @@ class GuideWindow(QWidget):
                     and stage.round_for_turn(self.display_turn) is None:
                 self.display_turn = None
         self._refresh_error = ""
+        self._ensure_icons(icon_files.collect_urls(guide))
+        self._build_legend_items()
         self._rebuild_stage_combo()
         self._rebuild_turn_buttons()
         self._refresh_card()
@@ -466,6 +517,145 @@ class GuideWindow(QWidget):
         self.placeholder.setText(text)
         self.placeholder.setVisible(bool(text))
 
+    # ------------------------------------------------------- 图例（图像）模式
+
+    def _fill_order_section(self, rnd: RoundInfo) -> None:
+        if self.icon_mode:
+            if not rnd.order:
+                lbl = QLabel(f"<span style='color:{theme.DIM}; font-size:12px;'>本回合没有行动数据</span>")
+                lbl.setObjectName("orderLabel")
+                lbl.setTextFormat(Qt.TextFormat.RichText)
+                self.order_lay.addWidget(lbl)
+                return
+            # 横向行动条：①头像→②头像→③头像
+            strip = QWidget()
+            flow = FlowLayout(strip, margin=0, h_spacing=2, v_spacing=4)
+            _enable_hfw(strip)
+            for i, item in enumerate(rnd.order):
+                if i:
+                    arrow = QLabel("→")
+                    arrow.setObjectName("stripArrow")
+                    arrow.setFixedHeight(ActionChip.H)
+                    arrow.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    flow.addWidget(arrow)
+                flow.addWidget(ActionChip(item))
+            self.order_lay.addWidget(strip)
+            # 精简图文明细行
+            cell_by_order = {c.order: c for c in rnd.cells if c.kind != "empty" and c.order}
+            for item in rnd.order:
+                self.order_lay.addWidget(OrderRow(item, cell_by_order.get(item.order)))
+        else:
+            for item_html in render.build_order_items(rnd):
+                lbl = QLabel(item_html)
+                lbl.setObjectName("orderLabel")
+                lbl.setWordWrap(True)
+                lbl.setTextFormat(Qt.TextFormat.RichText)
+                self.order_lay.addWidget(lbl)
+
+    def _icon_samples(self) -> dict[str, str]:
+        out = {"avatar": "", "skill": "", "repel": ""}
+        if self.guide is None:
+            return out
+        for st in self.guide.stages:
+            for r in st.rounds:
+                for o in r.order:
+                    if not out["avatar"] and o.avatar_url:
+                        out["avatar"] = o.avatar_url
+                    if not out["skill"] and o.skill_icon_url:
+                        out["skill"] = o.skill_icon_url
+                    if not out["repel"] and o.repel_url:
+                        out["repel"] = o.repel_url
+                    if all(out.values()):
+                        return out
+        return out
+
+    def _build_legend_items(self) -> None:
+        self._drop_layout_widgets(self.legend_flow)
+        samples = self._icon_samples()
+        items = [
+            (art.rounded_avatar(art.ICONS.pixmap(samples["avatar"]), 20, 5, "角"), "头像 = 角色"),
+            (art.action_pixmap("skills", 22, samples["skill"], ""), "技能图标 = 施放技能"),
+            (art.action_pixmap("damage", 22), "剑 = 普通攻击"),
+            (art.action_pixmap("repel", 22, "", samples["repel"]), "箭头 = 击退"),
+            (art.action_pixmap("dead", 22), "骷髅 = 无法战斗"),
+            (art.order_badge_pixmap(1, 20), "数字 = 行动顺序号位"),
+            (art.burst_pixmap(16), "火焰 = 爆发等级"),
+            (art.sp_pixmap(16), "菱形 = 剩余 SP"),
+        ]
+        for pix, text in items:
+            w = QWidget()
+            h = QHBoxLayout(w)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(4)
+            ic = QLabel()
+            ic.setPixmap(pix)
+            ic.setFixedSize(22, 22)
+            ic.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            h.addWidget(ic)
+            lbl = QLabel(text)
+            lbl.setObjectName("legendText")
+            h.addWidget(lbl)
+            self.legend_flow.addWidget(w)
+        self.legend_flow.invalidate()
+        self.legend_content.updateGeometry()
+
+    def _update_legend_visibility(self, show_for_round: bool) -> None:
+        vis = bool(show_for_round and self.icon_mode and self.guide is not None)
+        self.legend_box.setVisible(vis)
+        self.legend_content.setVisible(self._legend_open)
+        self.legend_toggle.setText("收起" if self._legend_open else "展开")
+
+    def _on_legend_toggle(self) -> None:
+        self._legend_open = not self._legend_open
+        self.legend_content.setVisible(self._legend_open)
+        self.legend_toggle.setText("收起" if self._legend_open else "展开")
+        self._save_ui_state()
+
+    def _on_mode_clicked(self, checked: bool) -> None:
+        self.icon_mode = bool(checked)
+        self._update_mode_btn()
+        self.board.set_icon_mode(self.icon_mode)
+        self._refresh_card()
+        self._save_ui_state()
+
+    def _update_mode_btn(self) -> None:
+        self.mode_btn.setChecked(self.icon_mode)
+        if self.icon_mode:
+            self.mode_btn.setToolTip("当前：图例（图像）模式 · 点击切换为文字模式")
+        else:
+            self.mode_btn.setToolTip("当前：文字模式 · 点击切换为图例（图像）模式")
+
+    # ---- 图标后台下载 ----
+    def _ensure_icons(self, urls: list[str]) -> None:
+        missing = icon_files.missing_urls(urls)
+        for u in missing:
+            if u not in self._pending_icon_urls:
+                self._pending_icon_urls.append(u)
+        self._start_icon_thread()
+
+    def _start_icon_thread(self) -> None:
+        if self._icon_thread is not None and self._icon_thread.isRunning():
+            return
+        if not self._pending_icon_urls:
+            return
+        batch = self._pending_icon_urls
+        self._pending_icon_urls = []
+        th = icon_files.IconDownloadThread(batch, parent=self)
+        th.icons_changed.connect(self._on_icons_changed)
+        th.finished_batch.connect(self._on_icons_batch_done)
+        self._icon_thread = th
+        th.start()
+
+    def _on_icons_changed(self) -> None:
+        self.board.update()
+        if self.guide is None:
+            return
+        self._build_legend_items()
+        self._refresh_card()
+
+    def _on_icons_batch_done(self, ok: int, fail: int) -> None:
+        self._start_icon_thread()
+
     def _refresh_card(self) -> None:
         self._clear_flags()
         self._clear_hints()
@@ -483,6 +673,7 @@ class GuideWindow(QWidget):
             self._set_overview_widgets_visible(False)
             self.notes_title.setVisible(False)
             self.notes_box.setVisible(False)
+            self.legend_box.setVisible(False)
             self.link_btn.setVisible(False)
             self.footer_label.setText("")
             return
@@ -495,6 +686,7 @@ class GuideWindow(QWidget):
             self._set_overview_widgets_visible(False)
             self.notes_title.setVisible(False)
             self.notes_box.setVisible(False)
+            self.legend_box.setVisible(False)
             self._set_placeholder("请选择关卡")
             self.link_btn.setVisible(True)
             self.footer_label.setText(self._footer_text())
@@ -534,16 +726,12 @@ class GuideWindow(QWidget):
                 self._add_flag(f"额外 +{rnd.extra_add} SP")
             self._set_overview_widgets_visible(False)
             self._set_turn_widgets_visible(True)
+            self.board.set_icon_mode(self.icon_mode)
             self.board.set_round(rnd)
-            for item_html in render.build_order_items(rnd):
-                lbl = QLabel(item_html)
-                lbl.setObjectName("orderLabel")
-                lbl.setWordWrap(True)
-                lbl.setTextFormat(Qt.TextFormat.RichText)
-                self.order_lay.addWidget(lbl)
+            self._fill_order_section(rnd)
             if rnd.hints:
                 for hint in rnd.hints:
-                    self.hints_lay.addWidget(HintCard(hint))
+                    self.hints_lay.addWidget(HintCard(hint, icon_mode=self.icon_mode, round_info=rnd))
             else:
                 empty = QLabel("本回合无额外注释（按上方摆位与行动顺序出招即可）")
                 empty.setObjectName("emptyHint")
@@ -559,6 +747,7 @@ class GuideWindow(QWidget):
             self.notes_title.setVisible(False)
             self.notes_box.setVisible(False)
 
+        self._update_legend_visibility(rnd is not None)
         self.link_btn.setVisible(True)
         self.footer_label.setText(self._footer_text())
 
@@ -770,6 +959,8 @@ class GuideWindow(QWidget):
             data = json.loads(UI_STATE_FILE.read_text(encoding="utf-8"))
             self.pinned = bool(data.get("pinned", True))
             self.docked = bool(data.get("docked", True))
+            self.icon_mode = bool(data.get("icon_mode", True))
+            self._legend_open = bool(data.get("legend_open", True))
             if data.get("x") is not None and data.get("y") is not None:
                 self._free_pos = (int(data["x"]), int(data["y"]))
         except Exception:
@@ -781,6 +972,8 @@ class GuideWindow(QWidget):
             data = {
                 "pinned": bool(self.pinned),
                 "docked": bool(self.docked),
+                "icon_mode": bool(self.icon_mode),
+                "legend_open": bool(self._legend_open),
                 "x": int(self.x()) if not self.docked else None,
                 "y": int(self.y()) if not self.docked else None,
             }
@@ -889,5 +1082,8 @@ class GuideWindow(QWidget):
             self._tracker_thread.wait(2000)
         if self._refresh_thread is not None and self._refresh_thread.isRunning():
             self._refresh_thread.wait(800)
+        if self._icon_thread is not None and self._icon_thread.isRunning():
+            self._icon_thread.stop()
+            self._icon_thread.wait(1500)
         self._save_ui_state()
         super().closeEvent(event)

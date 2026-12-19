@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
+from ..roledex import parse_costume_title
 from .ocr import RecOCR
 
 REF_W, REF_H = 1920, 1080
@@ -23,6 +24,10 @@ ROIS: dict[str, tuple[int, int, int, int]] = {
     "period": (236, 75, 425, 104),
     # 选关弹窗标题 “关卡N 普通”
     "popup_title": (490, 292, 668, 350),
+    # 角色「服装」页：左上角 “服装名 +N”（右侧可能带入“强化预览”字样，解析时裁掉）
+    "costume_title": (232, 20, 468, 82),
+    # 角色「服装」页：左下角 “选择服装” 标记（仅服装展示页有）
+    "costume_marker": (338, 946, 450, 986),
 }
 
 _OCR_FIX = str.maketrans({
@@ -41,11 +46,15 @@ class RawDetection:
     stage: Optional[int] = None
     title_seen: bool = False
     period_days: Optional[int] = None
+    # 角色服装展示页
+    role_marker: bool = False
+    costume_title: str = ""
+    costume_level: Optional[int] = None
     texts: dict[str, str] = field(default_factory=dict)
 
     @property
     def has_signal(self) -> bool:
-        return self.turn is not None or self.title_seen
+        return self.turn is not None or self.title_seen or self.role_marker
 
 
 def _digits(token: str) -> str:
@@ -165,5 +174,18 @@ class Detector:
             if stage is not None:
                 det.stage = stage
                 det.title_seen = True
+
+        # 4) 角色「服装」展示页：左下角“选择服装”标记 + 左上角“服装名 (+N)”
+        if det.turn is None and not det.title_seen and det.stage is None:
+            mtext, mscore = self._read(frame_bgr, "costume_marker", sx, sy)
+            det.texts["marker"] = f"{mtext}({mscore:.2f})"
+            if mscore >= 0.45 and ("服装" in mtext or "服裝" in mtext or "选择" in mtext):
+                det.role_marker = True
+                ttext, tscore = self._read(frame_bgr, "costume_title", sx, sy)
+                det.texts["costume"] = f"{ttext}({tscore:.2f})"
+                if tscore >= 0.35:
+                    name, level = parse_costume_title(ttext)
+                    det.costume_title = name
+                    det.costume_level = level
 
         return det

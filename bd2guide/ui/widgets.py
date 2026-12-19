@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLayout,
+    QPushButton,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
@@ -525,3 +526,45 @@ class OrderRow(QFrame):
 def _html(text) -> str:
     import html
     return html.escape(str(text or ""))
+
+
+class CollapsibleSection(QFrame):
+    """可折叠区块：标题行（带 收起/展开 按钮）+ 内容容器（body_lay 往里面加控件）。"""
+
+    def __init__(self, title: str, expanded: bool = True,
+                 parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.expanded = bool(expanded)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 2, 0, 2)
+        lay.setSpacing(4)
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(4)
+        self.title_label = QLabel(title)
+        self.title_label.setObjectName("sectionLabel")
+        head.addWidget(self.title_label)
+        head.addStretch(1)
+        self.toggle_btn = QPushButton("收起")
+        self.toggle_btn.setObjectName("linkBtn")
+        self.toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggle_btn.clicked.connect(self.toggle)
+        head.addWidget(self.toggle_btn)
+        lay.addLayout(head)
+        self.body = QWidget()
+        self.body_lay = QVBoxLayout(self.body)
+        self.body_lay.setContentsMargins(0, 0, 0, 0)
+        self.body_lay.setSpacing(5)
+        lay.addWidget(self.body)
+        self._apply()
+
+    def _apply(self) -> None:
+        self.body.setVisible(self.expanded)
+        self.toggle_btn.setText("收起" if self.expanded else "展开")
+
+    def toggle(self) -> None:
+        self.set_expanded(not self.expanded)
+
+    def set_expanded(self, on: bool) -> None:
+        self.expanded = bool(on)
+        self._apply()

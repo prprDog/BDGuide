@@ -14,7 +14,7 @@ if str(ROOT) not in sys.path:
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from bd2guide import store  # noqa: E402
+from bd2guide import icons as icon_files, roledex, store  # noqa: E402
 from bd2guide.recognition import window as W  # noqa: E402
 from bd2guide.ui.main_window import GuideWindow  # noqa: E402
 
@@ -41,6 +41,12 @@ def main() -> int:
     win._dock_timer.stop()
     if win._refresh_thread is not None and win._refresh_thread.isRunning():
         win._refresh_thread.wait(3000)
+    if win._dex_thread is not None and win._dex_thread.isRunning():
+        win._dex_thread.wait(8000)
+    if win.dex is None:
+        win.dex = roledex.load_dex()
+    if win._icon_thread is not None and win._icon_thread.isRunning():
+        win._icon_thread.wait(4000)
     win.docked = False
     win.resize(args.width, win.HEIGHT)
     win.show()
@@ -140,6 +146,65 @@ def main() -> int:
     show_state(5, 1)
     set_tracker("planning", 5, 1)
     snap("text_stage5_turn1_burst_sp")
+
+    # ---------------- 角色 / 服装攻略视图 ----------------
+    def show_costume(role_name: str, costume_name: str, level=None,
+                     manual: bool = False, note: str = "") -> None:
+        role = win.dex.by_name(role_name) if win.dex is not None else None
+        costume = role.costume(costume_name) if role is not None else None
+        if role is not None and costume is not None:
+            for u in (role.avatar_url, costume.skill_icon_url):
+                if u and not icon_files.icon_path(u).exists():
+                    icon_files.download_icon(u)
+        win._set_view("costume")
+        win.manual = manual
+        win.manual_bar.setVisible(manual)
+        win.display_role = role_name
+        win.display_costume = costume_name
+        win._costume_level = level
+        win._tier_label = None
+        win._costume_note = note
+        win.state.phase = "role_screen"
+        win.state.costume_title = costume_name
+        win.state.costume_level = level
+        win._rebuild_role_combo()
+        win._rebuild_costume_buttons()
+        win._refresh_costume_card(force=True)
+        win._update_status()
+
+    show_costume("厄尔比斯", "救赎之手", 5)
+    snap("costume_erbis_jiushu_5")
+
+    show_costume("达非", "暑假", 5)
+    snap("costume_dafei_shujia_5")
+
+    show_costume("斐杰", "叛夜", None)
+    snap("costume_feijie_panye")
+
+    win.resize(args.width, 1250)
+    app.processEvents()
+    show_costume("斐杰", "叛夜", None)
+    win._tier_label = "+5"
+    win._refresh_costume_card()
+    snap("costume_feijie_panye_tall_plus5")
+    win.resize(args.width, win.HEIGHT)
+    app.processEvents()
+
+    show_costume("达非", "明月", None, manual=True)
+    snap("costume_manual_mode")
+
+    show_costume(
+        "达非", "暑假", 5,
+        note="检测到角色界面，但未能匹配服装（顶部文字：未知文字）。可在上方手动选择角色与服装。",
+    )
+    snap("costume_unresolved_note")
+
+    win.resize(330, win.HEIGHT)
+    app.processEvents()
+    show_costume("达非", "暑假", 5)
+    snap("costume_dafei_shujia_w330")
+    win.resize(args.width, win.HEIGHT)
+    app.processEvents()
 
     # 离线截图不要污染正式运行时的窗口状态文件
     win._save_ui_state = lambda: None

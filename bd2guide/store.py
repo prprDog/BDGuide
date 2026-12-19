@@ -12,6 +12,7 @@ DATA_DIR = PROJECT_ROOT / "data"
 CACHE_FILE = DATA_DIR / "guide_cache.json"
 RAW_FILE = DATA_DIR / "guide_raw.json"
 ALIASES_FILE = DATA_DIR / "aliases.json"
+ROLES_CACHE_FILE = DATA_DIR / "roles_cache.json"
 ICONS_DIR = DATA_DIR / "icons"
 SAMPLES_DIR = PROJECT_ROOT / "samples"
 

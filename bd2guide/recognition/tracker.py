@@ -21,7 +21,7 @@ BATTLE_HOLD = 120.0  # 进入战斗后保持“in tactics”上下文的最长�
 @dataclass
 class TrackerState:
     phase: str = "not_in_tactics"
-    # phase: no_window / not_in_tactics / stage_list / stage_popup / planning / battle
+    # phase: no_window / not_in_tactics / stage_list / stage_popup / planning / battle / role_screen
     stage: Optional[int] = None
     turn: Optional[int] = None  # 仅 planning 相位下有效（当前画面上的 TURN）
     last_turn: Optional[int] = None  # 最近一次稳定回合号（战斗期间保留）
@@ -30,6 +30,9 @@ class TrackerState:
     stage_changed: bool = False
     turn_changed: bool = False
     entered_tactics: bool = False
+    # 角色服装展示页（phase == "role_screen" 时有效）
+    costume_title: str = ""
+    costume_level: Optional[int] = None
     timestamp: float = field(default_factory=time.time)
     debug: str = ""
 
@@ -49,6 +52,11 @@ class Tracker:
         self.stage_cand: Optional[int] = None
         self.stage_cand_count = 0
         self._prev_in_tactics = False
+        # 角色服装展示页
+        self.costume_title = ""
+        self.costume_level: Optional[int] = None
+        self.costume_cand: Optional[tuple[str, Optional[int]]] = None
+        self.costume_cand_count = 0
 
     def reset_for_no_window(self, now: Optional[float] = None) -> TrackerState:
         now = now if now is not None else time.time()
@@ -60,11 +68,16 @@ class Tracker:
         self.turn_cand_count = 0
         self.stage_cand = None
         self.stage_cand_count = 0
+        self.costume_title = ""
+        self.costume_level = None
+        self.costume_cand = None
+        self.costume_cand_count = 0
         self.last_signal_ts = None
         return self._state(now, stage_changed=False, turn_changed=False, entered=False)
 
     def _state(self, now: float, *, stage_changed: bool, turn_changed: bool,
                entered: bool, debug: str = "") -> TrackerState:
+        in_role = self.phase == "role_screen"
         return TrackerState(
             phase=self.phase,
             stage=self.stage,
@@ -75,6 +88,8 @@ class Tracker:
             stage_changed=stage_changed,
             turn_changed=turn_changed,
             entered_tactics=entered,
+            costume_title=self.costume_title if in_role else "",
+            costume_level=self.costume_level if in_role else None,
             timestamp=now,
             debug=debug,
         )
@@ -128,6 +143,35 @@ class Tracker:
         if det.period_days is not None:
             self.game_period_days = det.period_days
 
+        # ---- 角色服装标题平滑（换服装时需连续两帧一致；首次直接接受）----
+        if det.role_marker:
+            title = (det.costume_title or "").strip()
+            level = det.costume_level
+            if title:
+                if self.phase == "role_screen" and title == self.costume_title:
+                    self.costume_cand = None
+                    self.costume_cand_count = 0
+                    if level is not None:
+                        self.costume_level = level
+                else:
+                    cand = (title, level)
+                    if cand == self.costume_cand:
+                        self.costume_cand_count += 1
+                    else:
+                        self.costume_cand = cand
+                        self.costume_cand_count = 1
+                    if self.phase != "role_screen" or not self.costume_title \
+                            or self.costume_cand_count >= 2:
+                        self.costume_title = title
+                        self.costume_level = level
+                        self.costume_cand = None
+                        self.costume_cand_count = 0
+            elif self.phase == "role_screen" and level is not None and self.costume_title:
+                self.costume_level = level
+        else:
+            self.costume_cand = None
+            self.costume_cand_count = 0
+
         # ---- 相位 ----
         if det.turn is not None:
             self.phase = "planning"
@@ -139,6 +183,11 @@ class Tracker:
             self.last_kind = "popup" if det.stage is not None else "list"
             self.last_signal_ts = now
             self.in_tactics = True
+        elif det.role_marker:
+            self.phase = "role_screen"
+            self.last_kind = "role"
+            self.last_signal_ts = now
+            self.in_tactics = False
         elif self.in_tactics and self.last_signal_ts is not None:
             dt = now - self.last_signal_ts
             if dt <= GRACE:
@@ -151,6 +200,9 @@ class Tracker:
             else:
                 self.phase = "not_in_tactics"
                 self.in_tactics = False
+        elif self.last_kind == "role" and self.last_signal_ts is not None \
+                and now - self.last_signal_ts <= GRACE:
+            pass  # 角色界面 OCR 偶发丢帧，短暂保持
         else:
             self.phase = "not_in_tactics"
             self.in_tactics = False

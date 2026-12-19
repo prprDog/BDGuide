@@ -268,6 +268,108 @@ class TestIconsAndSchema(unittest.TestCase):
         self.assertEqual(Guide.from_dict({"schema": 1}).schema, 1)
 
 
+class TestRoleDex(unittest.TestCase):
+    @staticmethod
+    def _mk(value, typ="text", g=False):
+        return {"value": value, "type": typ, "isGlobal": g}
+
+    def test_parse_costume_title(self):
+        from bd2guide.roledex import parse_costume_title
+        self.assertEqual(parse_costume_title("救赎之手 +5"), ("救赎之手", 5))
+        self.assertEqual(parse_costume_title("暑假+5"), ("暑假", 5))
+        self.assertEqual(parse_costume_title("明月强化预"), ("明月", None))
+        self.assertEqual(parse_costume_title("禁忌圣诞"), ("禁忌圣诞", None))
+        self.assertEqual(parse_costume_title(""), ("", None))
+
+    def test_parse_costume_table(self):
+        from bd2guide.roledex import parse_costume_table
+        mk = self._mk
+        grid = [
+            [mk("服装名称"), mk("测试服装"), mk("服装定位", g=True), mk("服装类型", g=True)],
+            [mk("服装类别"), mk(""), mk("辅助"), mk("")],
+            [mk("服装简介", g=True), mk("简介文字")],
+            [mk("技能名称"), mk("测试技能")],
+            [mk("技能图标"), mk("//cdnimg-v2.gamekee.com/si.png", "image")],
+            [mk("技能效果"), mk("技能范围", g=True), mk("SP消耗"), mk("CD"), mk("效果")],
+            [mk("+0"), mk("//img/r.png", "image"), mk("3"), mk("5"), mk("效果0")],
+            [mk("+5"), mk("//img/r.png", "image"), mk("2"), mk("5"), mk("效果5")],
+            [mk("满破满潜力"), mk("//img/r.png", "image"), mk("2"), mk("5"), mk("效果满")],
+            [mk("爆发"), mk("消耗SP"), mk("爆发效果")],
+            [mk("爆发1"), mk("2"), mk("爆1效果")],
+            [mk("爆发2"), mk(""), mk("")],
+            [mk("技能潜力"), mk("潜力描述")],
+            [mk("潜力1"), mk("伤害+10%")],
+            [mk("服装梯度（4字符）", g=True), mk("强度描述（7字符）", g=True),
+             mk("强度标签1（3字符）", g=True), mk("强度标签2（3字符）", g=True),
+             mk("强度标签3（3字符）", g=True), mk("抽取建议（3字符）", g=True)],
+            [mk("T1.5"), mk("测试定位"), mk("魔兽"), mk("会战"), mk(""), mk("慎抽")],
+            [mk("活动类型"), mk("pickup")],
+            [mk("UP时间"), mk("11.5"), mk("11.19")],
+            [mk("服装毕业破度"), mk("+4")],
+            [mk("服装评测"), mk(""), mk("测试测评"), mk("//img/rv.png", "image")],
+        ]
+        c = parse_costume_table(grid)
+        self.assertEqual(c.name, "测试服装")
+        self.assertEqual(c.position, "辅助")
+        self.assertEqual(c.intro, "简介文字")
+        self.assertEqual(c.skill_name, "测试技能")
+        self.assertEqual(c.skill_icon_url, "//cdnimg-v2.gamekee.com/si.png")
+        self.assertEqual([t.label for t in c.tiers], ["+0", "+5", "满破满潜力"])
+        self.assertEqual((c.tiers[1].sp, c.tiers[1].cd, c.tiers[1].effect), ("2", "5", "效果5"))
+        self.assertEqual([b.label for b in c.bursts], ["爆发1"])
+        self.assertEqual((c.bursts[0].sp_cost, c.bursts[0].effect), ("2", "爆1效果"))
+        self.assertEqual(c.potentials, [["潜力1", "伤害+10%"]])
+        self.assertEqual(c.grade, "T1.5")
+        self.assertEqual(c.strength_desc, "测试定位")
+        self.assertEqual(c.tags, ["魔兽", "会战"])
+        self.assertEqual(c.advice, "慎抽")
+        self.assertEqual(c.event_type, "pickup")
+        self.assertEqual(c.up_time, "11.5 ~ 11.19")
+        self.assertEqual(c.graduation_level, "+4")
+        self.assertEqual(len(c.reviews), 1)
+        self.assertEqual(c.reviews[0].text, "测试测评")
+
+    def test_rating_empty_does_not_grab_next_section(self):
+        from bd2guide.roledex import parse_costume_table
+        mk = self._mk
+        grid = [
+            [mk("服装名称"), mk("救赎之手")],
+            [mk("服装梯度（4字符）", g=True), mk("强度描述（7字符）", g=True),
+             mk("强度标签1（3字符）", g=True), mk("强度标签2（3字符）", g=True),
+             mk("强度标签3（3字符）", g=True), mk("抽取建议（3字符）", g=True)],
+            [mk(""), mk(""), mk(""), mk(""), mk(""), mk("")],
+            [mk("活动类型"), mk("复刻/联动")],
+            [mk("UP时间"), mk("XX.XX")],
+        ]
+        c = parse_costume_table(grid)
+        self.assertEqual(c.name, "救赎之手")
+        self.assertEqual(c.grade, "")
+        self.assertEqual(c.advice, "")
+        self.assertEqual(c.strength_desc, "")
+        self.assertEqual(c.tags, [])
+
+    def test_resolve_costume(self):
+        from bd2guide.roledex import CostumeGuide, RoleDex, RoleGuide, resolve_costume
+        dex = RoleDex(roles=[
+            RoleGuide(name="厄尔比斯", star="4星", costumes=[CostumeGuide(name="救赎之手")]),
+            RoleGuide(name="达非", star="5星", costumes=[
+                CostumeGuide(name="明月"), CostumeGuide(name="暑假"), CostumeGuide(name="机智恋人")]),
+            RoleGuide(name="神圣悠丝缇亚", star="5星", costumes=[
+                CostumeGuide(name="找回的命运"), CostumeGuide(name="纯白圣诞")]),
+        ])
+        r = resolve_costume(dex, "救赎之手", level=5)
+        self.assertEqual((r[0].name, r[1].name, r[2]), ("厄尔比斯", "救赎之手", 5))
+        r = resolve_costume(dex, "暑假 +5")
+        self.assertEqual((r[0].name, r[1].name, r[2]), ("达非", "暑假", 5))
+        r = resolve_costume(dex, "明月强化预")
+        self.assertEqual((r[0].name, r[1].name, r[2]), ("达非", "明月", None))
+        self.assertIsNone(resolve_costume(dex, "完全不存在的服装"))
+        self.assertIsNone(resolve_costume(dex, ""))
+        # OCR 差一个字也能模糊匹配
+        r = resolve_costume(dex, "救赎之乎")
+        self.assertEqual((r[0].name, r[1].name), ("厄尔比斯", "救赎之手"))
+
+
 class TestTracker(unittest.TestCase):
     def test_full_flow(self):
         tr = Tracker()
@@ -349,6 +451,48 @@ class TestTracker(unittest.TestCase):
         # 无窗口
         st = tr.reset_for_no_window(now=t + 202.0)
         self.assertEqual(st.phase, "no_window")
+
+    def test_role_screen_flow(self):
+        tr = Tracker()
+        t = 5000.0
+        # 进入角色服装展示页：首次直接接受
+        st = tr.update(RawDetection(role_marker=True, costume_title="救赎之手", costume_level=5), now=t)
+        self.assertEqual(st.phase, "role_screen")
+        self.assertEqual(st.costume_title, "救赎之手")
+        self.assertEqual(st.costume_level, 5)
+        self.assertFalse(st.in_tactics)
+
+        # 换服装：第一帧只是候选，连续两帧一致才切换
+        st = tr.update(RawDetection(role_marker=True, costume_title="明月"), now=t + 0.6)
+        self.assertEqual(st.costume_title, "救赎之手")
+        st = tr.update(RawDetection(role_marker=True, costume_title="明月"), now=t + 1.2)
+        self.assertEqual(st.costume_title, "明月")
+        self.assertIsNone(st.costume_level)
+
+        # 偶发丢帧：宽限期内保持 role_screen
+        st = tr.update(RawDetection(), now=t + 1.8)
+        self.assertEqual(st.phase, "role_screen")
+
+        # 离开角色页去大厅：超过宽限期后 not_in_tactics
+        st = tr.update(RawDetection(), now=t + 5.0)
+        self.assertEqual(st.phase, "not_in_tactics")
+        self.assertEqual(st.costume_title, "")
+
+        # 再进入角色页（从 not_in_tactics）：直接接受新标题
+        st = tr.update(RawDetection(role_marker=True, costume_title="暑假", costume_level=5), now=t + 6.0)
+        self.assertEqual(st.phase, "role_screen")
+        self.assertEqual(st.costume_title, "暑假")
+        self.assertEqual(st.costume_level, 5)
+
+        # 切到战术教材规划画面：role_screen → planning
+        st = tr.update(RawDetection(turn=1), now=t + 7.0)
+        self.assertEqual(st.phase, "planning")
+        self.assertTrue(st.in_tactics)
+
+        # 再切回角色页：phase 不是 role_screen，直接接受标题
+        st = tr.update(RawDetection(role_marker=True, costume_title="纯白圣诞"), now=t + 8.0)
+        self.assertEqual(st.phase, "role_screen")
+        self.assertEqual(st.costume_title, "纯白圣诞")
 
 
 if __name__ == "__main__":

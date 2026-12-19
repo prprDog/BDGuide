@@ -11,6 +11,12 @@
 | `05_planning_turn3.png` | 第 1 关规划画面 TURN.3（点 BATTLE 后） | 2035×1146 |
 | `06_defeat.png` | DEFEAT 结算画面（返回 / 重新挑战） | 2035×1146 |
 | `guide_ui*.png`、`e2e_*.png` | 指南窗口实机/联调截图 | 331/420×850 |
-| `ui/*.png` | `tools/ui_snapshot.py` 离线渲染的界面状态 | 420×850 |
+| `ui/*.png` | `tools/ui_snapshot.py` 离线渲染的界面状态（含 `costume_*` 服装攻略视图） | 420/330×850 |
+| `char_01_enter.png` | 「更换角色」网格页（不触发服装攻略） | 2047×1155 |
+| `char_02_detail.png` | 角色详情「信息」页（不触发服装攻略） | 2047×1155 |
+| `char_03_costume.png` | 角色详情「服装」页：厄尔比斯「救赎之手 +5」，左下角「选择服装」 | 2047×1155 |
+| `char_09_costume3.png` | 达非「暑假 +5」（多服装 chibi：暑假/另一套） | 2047×1155 |
+| `char_10_costume4.png` | 达非「明月」（点击第二个 chibi 后左上角名称变化） | 2047×1155 |
+| `e2e_costume_*.png` | 服装攻略实机联调（自动识别/换服装/手动/恢复） | 404×850 |
 
 离线验证：`python tools/offline_test.py`

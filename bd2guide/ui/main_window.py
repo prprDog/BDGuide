@@ -23,13 +23,20 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import gamekee, icons as icon_files, store
+from .. import gamekee, icons as icon_files, roledex, store
 from ..model import Guide, RoundInfo, Stage
 from ..recognition import window as W
 from ..recognition.detector import Detector
 from ..recognition.tracker import Tracker, TrackerState
 from . import art, render, theme
-from .widgets import ActionChip, BoardWidget, FlowLayout, HintCard, OrderRow
+from .widgets import (
+    ActionChip,
+    BoardWidget,
+    CollapsibleSection,
+    FlowLayout,
+    HintCard,
+    OrderRow,
+)
 
 
 def _enable_hfw(w: QWidget) -> None:
@@ -37,6 +44,35 @@ def _enable_hfw(w: QWidget) -> None:
     sp = w.sizePolicy()
     sp.setHeightForWidth(True)
     w.setSizePolicy(sp)
+
+
+def _esc(text) -> str:
+    import html
+    return html.escape(str(text or ""))
+
+
+# 梯度颜色（T0 最强 → T2 一般）
+_GRADE_COLORS = {
+    "T0": "#e05d5d", "T0.5": "#e07b4f", "T1": "#f2b350", "T1.5": "#f2b350",
+    "T2": "#6aaef5", "T2.5": "#6aaef5", "T3": "#8ea2bc",
+}
+
+
+def _grade_color(grade: str) -> str:
+    g = (grade or "").strip().upper()
+    if g in _GRADE_COLORS:
+        return _GRADE_COLORS[g]
+    try:
+        val = float(g.lstrip("T"))
+        if val <= 0.5:
+            return "#e05d5d"
+        if val <= 1.0:
+            return "#e07b4f"
+        if val <= 1.5:
+            return "#f2b350"
+        return "#6aaef5"
+    except Exception:
+        return theme.MUTED
 
 UI_STATE_FILE = store.DATA_DIR / "ui_state.json"
 
@@ -154,6 +190,19 @@ class GuideWindow(QWidget):
         self._refresh_thread: Optional[RefreshThread] = None
         self._tracker_thread: Optional[TrackerThread] = None
         self._first_dock = True
+        # ---- 角色 / 服装攻略 ----
+        self.dex: Optional[roledex.RoleDex] = None
+        self.view = "tactics"  # tactics / costume
+        self._view_ready = False
+        self.display_role: Optional[str] = None
+        self.display_costume: Optional[str] = None
+        self._costume_level: Optional[int] = None
+        self._tier_label: Optional[str] = None
+        self._costume_note = ""
+        self._costume_card_key = None
+        self._dex_thread: Optional[roledex.DexRefreshThread] = None
+        self._dex_syncing = False
+        self._dex_progress = ""
 
         self._load_ui_state()
 
@@ -167,6 +216,7 @@ class GuideWindow(QWidget):
         self.setWindowTitle("BD2 战术指南")
         self.resize(self.WIDTH_PREF, self.HEIGHT)
 
+        self.dex = roledex.load_dex()
         self._build_ui()
         self._update_mode_btn()
         if self.guide is not None:
@@ -177,7 +227,7 @@ class GuideWindow(QWidget):
         self._tracker_thread.state_changed.connect(self._on_tracker_state)
         self._tracker_thread.start()
 
-        # 后台：启动时检查攻略更新
+        # 后台：启动时检查攻略更新（同时增量检查角色图鉴）
         self._start_refresh(full=False)
 
         # 停靠定时器
@@ -283,15 +333,37 @@ class GuideWindow(QWidget):
         sel_lay.setContentsMargins(12, 8, 12, 8)
         sel_lay.setSpacing(6)
 
+        # 战术教材选择器（关卡 + 回合）
+        self.tac_selector = QWidget()
+        tac_lay = QVBoxLayout(self.tac_selector)
+        tac_lay.setContentsMargins(0, 0, 0, 0)
+        tac_lay.setSpacing(6)
         self.stage_combo = QComboBox()
         self.stage_combo.setObjectName("stageCombo")
         self.stage_combo.currentIndexChanged.connect(self._on_stage_combo_changed)
-        sel_lay.addWidget(self.stage_combo)
+        tac_lay.addWidget(self.stage_combo)
 
         self.turn_host = QWidget()
         self.turn_flow = FlowLayout(self.turn_host, margin=0, h_spacing=6, v_spacing=6)
         _enable_hfw(self.turn_host)
-        sel_lay.addWidget(self.turn_host)
+        tac_lay.addWidget(self.turn_host)
+        sel_lay.addWidget(self.tac_selector)
+
+        # 角色 / 服装选择器（角色下拉 + 该角色服装按钮）
+        self.costume_selector = QWidget()
+        cs_lay = QVBoxLayout(self.costume_selector)
+        cs_lay.setContentsMargins(0, 0, 0, 0)
+        cs_lay.setSpacing(6)
+        self.role_combo = QComboBox()
+        self.role_combo.setObjectName("stageCombo")
+        self.role_combo.currentIndexChanged.connect(self._on_role_combo_changed)
+        cs_lay.addWidget(self.role_combo)
+        self.costume_host = QWidget()
+        self.costume_flow = FlowLayout(self.costume_host, margin=0, h_spacing=6, v_spacing=6)
+        _enable_hfw(self.costume_host)
+        cs_lay.addWidget(self.costume_host)
+        self.costume_selector.setVisible(False)
+        sel_lay.addWidget(self.costume_selector)
         root.addWidget(selector)
 
         # ---- 可滚动内容 ----
@@ -420,8 +492,116 @@ class GuideWindow(QWidget):
         cl.addWidget(self.footer_label)
         cl.addStretch(1)
 
+        self._build_costume_panel()
         self.scroll.setWidget(self.content)
         root.addWidget(self.scroll, 1)
+
+    def _build_costume_panel(self) -> None:
+        """构造「角色 / 服装攻略」视图的内容面板（与战术教材视图共用滚动区）。"""
+        self.costume_content = QWidget()
+        self.costume_content.setObjectName("content")
+        ccl = QVBoxLayout(self.costume_content)
+        ccl.setContentsMargins(9, 9, 9, 10)
+        ccl.setSpacing(6)
+        ccl.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+        # 标题：头像 + 服装名 + 角色信息
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        self.c_avatar = QLabel()
+        self.c_avatar.setFixedSize(46, 46)
+        head.addWidget(self.c_avatar, 0, Qt.AlignmentFlag.AlignTop)
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(1)
+        self.c_title = QLabel("")
+        self.c_title.setObjectName("cardTitle")
+        self.c_title.setWordWrap(True)
+        col.addWidget(self.c_title)
+        self.c_sub = QLabel("")
+        self.c_sub.setObjectName("cardSub")
+        self.c_sub.setWordWrap(True)
+        col.addWidget(self.c_sub)
+        head.addLayout(col, 1)
+        ccl.addLayout(head)
+
+        self.c_flags_host = QWidget()
+        self.c_flags_lay = FlowLayout(self.c_flags_host, margin=0, h_spacing=5, v_spacing=4)
+        _enable_hfw(self.c_flags_host)
+        ccl.addWidget(self.c_flags_host)
+
+        self.c_intro_box = QFrame()
+        self.c_intro_box.setObjectName("notesBox")
+        ib = QVBoxLayout(self.c_intro_box)
+        ib.setContentsMargins(10, 7, 10, 7)
+        self.c_intro = QLabel("")
+        self.c_intro.setObjectName("notesLabel")
+        self.c_intro.setWordWrap(True)
+        self.c_intro.setTextFormat(Qt.TextFormat.RichText)
+        ib.addWidget(self.c_intro)
+        ccl.addWidget(self.c_intro_box)
+
+        # 技能效果（档位可切）
+        self.sec_skill = CollapsibleSection("技能效果（随强化等级变化）", expanded=True)
+        sc = self.sec_skill.body_lay
+        skill_head = QHBoxLayout()
+        skill_head.setSpacing(8)
+        self.c_skill_icon = QLabel()
+        self.c_skill_icon.setFixedSize(38, 38)
+        skill_head.addWidget(self.c_skill_icon, 0, Qt.AlignmentFlag.AlignTop)
+        self.c_skill_name = QLabel("")
+        self.c_skill_name.setObjectName("orderLabel")
+        self.c_skill_name.setWordWrap(True)
+        self.c_skill_name.setTextFormat(Qt.TextFormat.RichText)
+        skill_head.addWidget(self.c_skill_name, 1)
+        sc.addLayout(skill_head)
+        self.c_tier_host = QWidget()
+        self.c_tier_flow = FlowLayout(self.c_tier_host, margin=0, h_spacing=5, v_spacing=5)
+        _enable_hfw(self.c_tier_host)
+        sc.addWidget(self.c_tier_host)
+        self.c_tier_stats = QLabel("")
+        self.c_tier_stats.setObjectName("orderLabel")
+        self.c_tier_stats.setWordWrap(True)
+        self.c_tier_stats.setTextFormat(Qt.TextFormat.RichText)
+        sc.addWidget(self.c_tier_stats)
+        self.c_tier_effect_frame = QFrame()
+        self.c_tier_effect_frame.setObjectName("hintCard")
+        tef = QVBoxLayout(self.c_tier_effect_frame)
+        tef.setContentsMargins(9, 7, 8, 7)
+        self.c_tier_effect = QLabel("")
+        self.c_tier_effect.setObjectName("hintText")
+        self.c_tier_effect.setWordWrap(True)
+        tef.addWidget(self.c_tier_effect)
+        sc.addWidget(self.c_tier_effect_frame)
+        ccl.addWidget(self.sec_skill)
+
+        # 爆发 / 潜力 / 评测
+        self.sec_burst = CollapsibleSection("爆发", expanded=True)
+        ccl.addWidget(self.sec_burst)
+        self.sec_potential = CollapsibleSection("技能潜力", expanded=False)
+        ccl.addWidget(self.sec_potential)
+        self.sec_review = CollapsibleSection("评测 / 攻略链接", expanded=False)
+        ccl.addWidget(self.sec_review)
+
+        self.c_placeholder = QLabel("")
+        self.c_placeholder.setObjectName("placeholder")
+        self.c_placeholder.setWordWrap(True)
+        self.c_placeholder.setTextFormat(Qt.TextFormat.RichText)
+        ccl.addWidget(self.c_placeholder)
+
+        foot = QHBoxLayout()
+        self.c_link_btn = QPushButton("查看 gamekee 角色图鉴 ↗")
+        self.c_link_btn.setObjectName("linkBtn")
+        self.c_link_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.c_link_btn.clicked.connect(self._open_role_url)
+        foot.addWidget(self.c_link_btn)
+        foot.addStretch(1)
+        ccl.addLayout(foot)
+        self.c_footer = QLabel("")
+        self.c_footer.setObjectName("footerLabel")
+        self.c_footer.setWordWrap(True)
+        ccl.addWidget(self.c_footer)
+        ccl.addStretch(1)
 
     # ------------------------------------------------------------ 数据 → UI
 
@@ -648,6 +828,9 @@ class GuideWindow(QWidget):
 
     def _on_icons_changed(self) -> None:
         self.board.update()
+        if self.view == "costume":
+            self._refresh_costume_card(force=True)
+            return
         if self.guide is None:
             return
         self._build_legend_items()
@@ -765,10 +948,476 @@ class GuideWindow(QWidget):
             parts.append(self.guide.season.title.replace("攻略", "").strip())
         return " · ".join(parts)
 
+    # ------------------------------------------------------ 角色 / 服装攻略
+
+    def _set_view(self, view: str) -> None:
+        view = "costume" if view == "costume" else "tactics"
+        if view == self.view and self._view_ready:
+            return
+        self._view_ready = True
+        self.view = view
+        self.scroll.takeWidget()
+        if view == "costume":
+            self.tac_selector.setVisible(False)
+            self.costume_selector.setVisible(True)
+            self.mode_btn.setVisible(False)
+            self.scroll.setWidget(self.costume_content)
+        else:
+            self.costume_selector.setVisible(False)
+            self.tac_selector.setVisible(True)
+            self.mode_btn.setVisible(True)
+            self.scroll.setWidget(self.content)
+        self.scroll.verticalScrollBar().setValue(0)
+        self._update_season_bar()
+
+    def _enter_costume_view(self) -> None:
+        if self.view != "costume":
+            self.manual = False
+            self.manual_bar.setVisible(False)
+            self._set_view("costume")
+            self._tier_label = None
+            self.display_role = None
+            self.display_costume = None
+            self._costume_level = None
+            self._costume_note = ""
+            self._costume_card_key = None
+            self._rebuild_role_combo()
+            self._rebuild_costume_buttons()
+        self._sync_costume_from_tracker()
+        self._update_status()
+
+    def _leave_costume_view(self) -> None:
+        self.manual = False
+        self.manual_bar.setVisible(False)
+        self._set_view("tactics")
+        if self.guide is not None:
+            self._resync_from_tracker()
+        self._update_status()
+
+    def _sync_costume_from_tracker(self) -> None:
+        st = self.state
+        if st.phase != "role_screen":
+            self._update_status()
+            return
+        raw_title = st.costume_title or ""
+        if self.dex is None:
+            if self._dex_syncing:
+                self._costume_note = f"图鉴数据尚未就绪，正在后台更新… {self._dex_progress}".strip()
+            else:
+                self._costume_note = "尚未加载角色图鉴，请点右上角「刷新」或在上方手动选择角色"
+            self._refresh_costume_card()
+            self._update_status()
+            return
+        res = roledex.resolve_costume(self.dex, raw_title, level=st.costume_level) if raw_title else None
+        if res is None:
+            self._costume_note = (
+                f"检测到角色界面，但未能匹配服装（顶部文字：{raw_title or '未读出'}）。"
+                "可在上方手动选择角色与服装。"
+            )
+        else:
+            role, costume, lv = res
+            self._costume_note = ""
+            changed = (role.name != self.display_role or costume.name != self.display_costume)
+            if changed:
+                self.display_role = role.name
+                self.display_costume = costume.name
+                self._tier_label = None
+                self._rebuild_role_combo()
+                self._rebuild_costume_buttons()
+            self._costume_level = lv
+        self._refresh_costume_card()
+        self._update_status()
+
+    def _effective_tier(self, costume) -> str:
+        if costume is None or not costume.tiers:
+            return ""
+        labels = [t.label for t in costume.tiers]
+        if self._tier_label and self._tier_label in labels:
+            return self._tier_label
+        if self._costume_level is not None:
+            lab = f"+{self._costume_level}"
+            if lab in labels:
+                return lab
+        if "满破满潜力" in labels:
+            return "满破满潜力"
+        return labels[-1]
+
+    def _on_tier_clicked(self, label: str) -> None:
+        self._tier_label = label
+        self._refresh_costume_card()
+
+    def _rebuild_role_combo(self) -> None:
+        self.role_combo.blockSignals(True)
+        self.role_combo.clear()
+        if self.dex is not None:
+            for role in self.dex.sorted_roles():
+                self.role_combo.addItem(f"{role.star or '?'} · {role.name}", role.name)
+            idx = self.role_combo.findData(self.display_role)
+            if idx >= 0:
+                self.role_combo.setCurrentIndex(idx)
+        self.role_combo.blockSignals(False)
+
+    def _rebuild_costume_buttons(self) -> None:
+        self._drop_layout_widgets(self.costume_flow)
+        role = None
+        if self.dex is not None and self.display_role:
+            role = self.dex.by_name(self.display_role)
+        if role is None or not role.costumes:
+            self.costume_host.setVisible(False)
+            return
+        self.costume_host.setVisible(True)
+        for c in role.costumes:
+            btn = QPushButton(c.name)
+            btn.setObjectName("turnBtn")
+            btn.setCheckable(True)
+            btn.setChecked(c.name == self.display_costume)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, n=c.name: self._on_costume_clicked(n))
+            self.costume_flow.addWidget(btn)
+        self.costume_flow.invalidate()
+        self.costume_host.updateGeometry()
+
+    def _on_role_combo_changed(self, _index: int) -> None:
+        name = self.role_combo.currentData()
+        if name is None or self.dex is None:
+            return
+        role = self.dex.by_name(str(name))
+        if role is None:
+            return
+        self.manual = True
+        self.manual_bar.setVisible(True)
+        self.display_role = role.name
+        self.display_costume = role.costumes[0].name if role.costumes else None
+        self._costume_level = None
+        self._tier_label = None
+        self._costume_note = ""
+        self._rebuild_costume_buttons()
+        self._refresh_costume_card(force=True)
+        self._update_status()
+
+    def _on_costume_clicked(self, name: str) -> None:
+        self.manual = True
+        self.manual_bar.setVisible(True)
+        self.display_costume = name
+        self._costume_level = None
+        self._tier_label = None
+        self._costume_note = ""
+        self._rebuild_costume_buttons()
+        self._refresh_costume_card(force=True)
+        self._update_status()
+
+    def _dex_footer_text(self, role=None) -> str:
+        parts = []
+        if role is not None and role.updated_at:
+            try:
+                ts = _dt.datetime.fromtimestamp(role.updated_at).strftime("%m-%d %H:%M")
+                parts.append(f"角色图鉴更新 {ts}")
+            except Exception:
+                pass
+        if self.dex is not None:
+            parts.append(f"收录 {len(self.dex.roles)} 个角色")
+        if self._dex_syncing:
+            parts.append("后台更新中…")
+        return " · ".join(parts)
+
+    def _open_url(self, url: str) -> None:
+        if url:
+            QDesktopServices.openUrl(QUrl(url))
+
+    def _open_role_url(self) -> None:
+        role = None
+        if self.dex is not None and self.display_role:
+            role = self.dex.by_name(self.display_role)
+        if role is not None and role.url:
+            self._open_url(role.url)
+
+    def _clear_costume_dynamic(self) -> None:
+        self._drop_layout_widgets(self.c_flags_lay)
+        self._drop_layout_widgets(self.c_tier_flow)
+        self._drop_layout_widgets(self.sec_burst.body_lay)
+        self._drop_layout_widgets(self.sec_potential.body_lay)
+        self._drop_layout_widgets(self.sec_review.body_lay)
+
+    def _refresh_costume_card(self, force: bool = False) -> None:
+        if self.view != "costume":
+            return
+        role = None
+        if self.dex is not None and self.display_role:
+            role = self.dex.by_name(self.display_role)
+        costume = role.costume(self.display_costume) if (role is not None and self.display_costume) else None
+        tier_label = self._effective_tier(costume) if costume is not None else ""
+        note = self._costume_note
+        key = (
+            role.content_id if role else 0,
+            role.updated_at if role else 0,
+            role.name if role else "",
+            costume.name if costume else "",
+            tier_label,
+            self._costume_level,
+            note,
+            self.dex.synced_at if self.dex is not None else "",
+        )
+        if not force and key == self._costume_card_key:
+            return
+        self._costume_card_key = key
+        self._clear_costume_dynamic()
+        for sec in (self.sec_skill, self.sec_burst, self.sec_potential, self.sec_review):
+            sec.setVisible(False)
+        self.c_intro_box.setVisible(False)
+        self.c_link_btn.setVisible(False)
+        self.c_placeholder.setText("")
+
+        if role is None or costume is None:
+            self.c_title.setText("服装攻略")
+            self.c_sub.setText("")
+            self.c_avatar.setPixmap(art.rounded_avatar(None, 46, 10, "?"))
+            self.c_placeholder.setText(
+                note or "尚未识别到服装。请进入游戏「角色 → 服装」页，或在上方手动选择角色与服装。"
+            )
+            self.c_footer.setText(self._dex_footer_text(None))
+            return
+
+        # ---- 头部 ----
+        self.c_avatar.setPixmap(art.rounded_avatar(art.ICONS.pixmap(role.avatar_url), 46, 10, role.name))
+        title = costume.name or "（未命名服装）"
+        if self._costume_level is not None:
+            title += f"  +{self._costume_level}"
+        self.c_title.setText(title)
+        sub = [role.name, role.star, role.element, role.attack_type, role.role_position]
+        if costume.position:
+            sub.append(costume.position)
+        self.c_sub.setText(" · ".join([s for s in sub if s]))
+
+        # ---- 评价标签 ----
+        if costume.grade:
+            gc = _grade_color(costume.grade)
+            chip = QLabel(f"梯度 {costume.grade}")
+            chip.setStyleSheet(
+                f"background-color:{gc}; color:#1b1206; border-radius:5px;"
+                " padding:2px 8px; font-size:12px; font-weight:800;"
+            )
+            self.c_flags_lay.addWidget(chip)
+        if costume.advice:
+            advice_colors = {"必抽": "#e05d5d", "建议抽": "#f2b350", "可抽": "#4fc9d8",
+                             "慎抽": "#c8a66a", "不抽": "#8ea2bc"}
+            col = advice_colors.get(costume.advice.strip(), theme.ACCENT)
+            chip = QLabel(f"抽取建议：{costume.advice}")
+            chip.setStyleSheet(
+                f"background-color:#1c2739; color:{col}; border:1px solid {col};"
+                " border-radius:5px; padding:1px 7px; font-size:11px; font-weight:700;"
+            )
+            self.c_flags_lay.addWidget(chip)
+        if costume.strength_desc:
+            chip = QLabel(costume.strength_desc)
+            chip.setObjectName("flagChip")
+            self.c_flags_lay.addWidget(chip)
+        for tag in costume.tags:
+            chip = QLabel(tag)
+            chip.setStyleSheet(
+                "background-color:#16283f; color:#7fb4ff; border:1px solid #2a4a72;"
+                " border-radius:5px; padding:1px 7px; font-size:11px; font-weight:600;"
+            )
+            self.c_flags_lay.addWidget(chip)
+        if costume.graduation_level:
+            chip = QLabel(f"毕业破度 {costume.graduation_level}")
+            chip.setObjectName("flagChip")
+            self.c_flags_lay.addWidget(chip)
+        if costume.event_type:
+            chip = QLabel(costume.event_type)
+            chip.setObjectName("flagChip")
+            self.c_flags_lay.addWidget(chip)
+        if costume.up_time:
+            chip = QLabel(f"UP {costume.up_time}")
+            chip.setObjectName("flagChip")
+            self.c_flags_lay.addWidget(chip)
+
+        # ---- 简介 ----
+        if costume.intro:
+            self.c_intro_box.setVisible(True)
+            self.c_intro.setText(f"<span style='color:{theme.MUTED}; font-size:12px;'>{_esc(costume.intro)}</span>")
+
+        # ---- 技能效果 ----
+        if costume.tiers or costume.skill_name:
+            self.sec_skill.setVisible(True)
+            self.c_skill_icon.setPixmap(art.action_pixmap("skills", 38, costume.skill_icon_url, ""))
+            self.c_skill_name.setText(
+                f"<span style='color:{theme.ACCENT}; font-size:11px; font-weight:700;'>技能</span>&nbsp;"
+                f"<span style='color:{theme.TEXT}; font-size:14px; font-weight:700;'>"
+                f"{_esc(costume.skill_name or '（无技能名）')}</span>"
+            )
+            for t in costume.tiers:
+                btn = QPushButton(t.label)
+                btn.setObjectName("turnBtn")
+                btn.setCheckable(True)
+                btn.setChecked(t.label == tier_label)
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.clicked.connect(lambda _=False, lab=t.label: self._on_tier_clicked(lab))
+                self.c_tier_flow.addWidget(btn)
+            tier = next((t for t in costume.tiers if t.label == tier_label), None)
+            if tier is not None:
+                stats = []
+                if tier.sp:
+                    stats.append(f"SP <b style='color:#7fe0ee;'>{_esc(tier.sp)}</b>")
+                if tier.cd:
+                    stats.append(f"CD <b style='color:#ffbe6b;'>{_esc(tier.cd)}</b>")
+                if self._tier_label is None and self._costume_level is not None \
+                        and tier.label == f"+{self._costume_level}":
+                    stats.append(
+                        f"<span style='color:{theme.MUTED}; font-size:11px;'>"
+                        f"（按识别到的强化等级 +{self._costume_level} 显示）</span>"
+                    )
+                self.c_tier_stats.setText(
+                    " ｜ ".join(stats) if stats
+                    else f"<span style='color:{theme.DIM};'>该档位无 SP/CD 数据</span>"
+                )
+                self.c_tier_effect.setText(tier.effect or "（该档位无效果描述）")
+            else:
+                self.c_tier_stats.setText(
+                    f"<span style='color:{theme.DIM};'>图鉴暂无技能效果档位数据</span>"
+                )
+                self.c_tier_effect.setText("")
+
+        # ---- 爆发 ----
+        if costume.bursts:
+            self.sec_burst.setVisible(True)
+            for b in costume.bursts:
+                html = f"<span style='color:{theme.ACCENT}; font-weight:700;'>{_esc(b.label)}</span>"
+                if b.sp_cost:
+                    html += f"<span style='color:{theme.TEAL}; font-weight:700;'> 消耗SP {_esc(b.sp_cost)}</span>"
+                html += (f"<br><span style='color:{theme.TEXT}; font-size:12px;'>"
+                         f"{_esc(b.effect)}</span>")
+                lbl = QLabel(html)
+                lbl.setObjectName("orderLabel")
+                lbl.setWordWrap(True)
+                lbl.setTextFormat(Qt.TextFormat.RichText)
+                self.sec_burst.body_lay.addWidget(lbl)
+
+        # ---- 潜力 ----
+        if costume.potentials:
+            self.sec_potential.setVisible(True)
+            for lab, desc in costume.potentials:
+                lbl = QLabel(
+                    f"<span style='color:{theme.ACCENT}; font-weight:700;'>{_esc(lab)}</span> "
+                    f"<span style='color:{theme.TEXT}; font-size:12px;'>{_esc(desc)}</span>"
+                )
+                lbl.setObjectName("orderLabel")
+                lbl.setWordWrap(True)
+                lbl.setTextFormat(Qt.TextFormat.RichText)
+                self.sec_potential.body_lay.addWidget(lbl)
+
+        # ---- 评测 / 攻略链接 ----
+        review_widgets = 0
+        for rv in costume.reviews:
+            if rv.url and rv.url.startswith("http"):
+                btn = QPushButton(f"↗ {rv.text or rv.url}（{rv.owner}）")
+                btn.setObjectName("linkBtn")
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.clicked.connect(lambda _=False, u=rv.url: self._open_url(u))
+                self.sec_review.body_lay.addWidget(btn)
+                review_widgets += 1
+            elif rv.text:
+                lbl = QLabel(f"· {rv.text}")
+                lbl.setObjectName("notesLabel")
+                lbl.setWordWrap(True)
+                self.sec_review.body_lay.addWidget(lbl)
+                review_widgets += 1
+        if review_widgets:
+            self.sec_review.setVisible(True)
+
+        # ---- 占位/提示 ----
+        if note:
+            self.c_placeholder.setText(
+                f"<span style='color:{theme.YELLOW};'>{_esc(note)}</span>"
+            )
+
+        # ---- 底部 ----
+        self.c_link_btn.setVisible(True)
+        self.c_footer.setText(self._dex_footer_text(role))
+
+        # 按需下载角色头像 / 技能图标
+        self._ensure_icons([u for u in (role.avatar_url, costume.skill_icon_url) if u])
+
+    def _start_dex_refresh(self, force: bool = False) -> None:
+        if self._dex_thread is not None and self._dex_thread.isRunning():
+            return
+        self._dex_syncing = True
+        th = roledex.DexRefreshThread(self.dex, force=force, parent=self)
+        th.progress.connect(self._on_dex_progress)
+        th.done.connect(self._on_dex_done)
+        th.failed.connect(self._on_dex_failed)
+        self._dex_thread = th
+        th.start()
+        if self.view == "costume":
+            self._update_status()
+
+    def _on_dex_progress(self, msg: str) -> None:
+        self._dex_progress = msg
+        if self.view == "costume":
+            if self.dex is None and self.state.phase == "role_screen" and not self.manual:
+                self._sync_costume_from_tracker()
+            else:
+                self._update_status()
+
+    def _on_dex_done(self, dex) -> None:
+        self._dex_syncing = False
+        self._dex_progress = ""
+        if dex is not None:
+            self.dex = dex
+        if self.view == "costume":
+            if not self.manual and self.state.phase == "role_screen":
+                self._sync_costume_from_tracker()
+            else:
+                self._rebuild_role_combo()
+                self._rebuild_costume_buttons()
+                self._refresh_costume_card()
+        self._update_status()
+
+    def _on_dex_failed(self, msg: str) -> None:
+        self._dex_syncing = False
+        self._dex_progress = ""
+        if self.view == "costume":
+            if self.dex is None:
+                self._costume_note = f"角色图鉴更新失败：{msg}"
+                self._refresh_costume_card()
+        self._update_status()
+
+    def _costume_live_status(self) -> tuple[str, str]:
+        st = self.state
+        if self._fetching:
+            return ("◌ 正在获取最新攻略…", theme.ACCENT)
+        if self.dex is None and self._dex_syncing:
+            prog = f" {self._dex_progress}" if self._dex_progress else ""
+            return (f"◌ 正在更新角色图鉴…{prog}", theme.ACCENT)
+        if self.guide is None and self.dex is None and not self._dex_syncing:
+            return ("○ 尚未加载攻略", theme.MUTED)
+        if st.phase != "role_screen":
+            return ("○ 未在角色界面", theme.MUTED)
+        if self.dex is None:
+            return ("◐ 检测到角色界面 · 角色图鉴尚未就绪", theme.YELLOW)
+        if self.display_role and self.display_costume and not self._costume_note:
+            lv = f" +{self._costume_level}" if self._costume_level is not None else ""
+            return (f"● 已识别 · {self.display_role} · {self.display_costume}{lv}", theme.GREEN)
+        return ("◐ 检测到角色界面 · 未能识别服装（请手动选择）", theme.YELLOW)
+
     # ---------------------------------------------------------- 状态与提示
 
     def _on_tracker_state(self, st: TrackerState) -> None:
         self.state = st
+        # ---- 角色「服装」展示页：自动切到服装攻略视图 ----
+        if st.phase == "role_screen":
+            if self.view != "costume":
+                self._enter_costume_view()
+            elif not self.manual:
+                self._sync_costume_from_tracker()
+            self._update_status()
+            self._update_season_bar()
+            return
+        # ---- 离开角色界面：自动回到战术教材视图 ----
+        if self.view == "costume":
+            self._leave_costume_view()
+            self._update_season_bar()
+            return
+
         self._update_status()
         self._update_season_bar()
         if self.guide is None:
@@ -801,6 +1450,8 @@ class GuideWindow(QWidget):
         # battle / not_in_tactics / no_window：保持当前卡片不变
 
     def _live_status(self) -> tuple[str, str]:
+        if self.view == "costume":
+            return self._costume_live_status()
         st = self.state
         if self._fetching:
             return ("◌ 正在获取最新攻略…", theme.ACCENT)
@@ -834,6 +1485,15 @@ class GuideWindow(QWidget):
         self.status_label.setStyleSheet(f"color:{color};")
 
     def _update_season_bar(self) -> None:
+        if self.view == "costume":
+            if self._refresh_error:
+                self.season_label.setText(
+                    f"⚠ 攻略刷新失败：{self._refresh_error}（继续使用本地缓存）"
+                )
+                self.season_bar.setVisible(True)
+            else:
+                self.season_bar.setVisible(False)
+            return
         msgs: list[str] = []
         if self._refresh_error:
             msgs.append(f"攻略刷新失败：{self._refresh_error}（继续使用本地缓存）")
@@ -907,6 +1567,16 @@ class GuideWindow(QWidget):
         self._refresh_card()
 
     def _on_resume_clicked(self) -> None:
+        if self.view == "costume":
+            self.manual = False
+            self.manual_bar.setVisible(False)
+            self._tier_label = None
+            if self.state.phase == "role_screen":
+                self._sync_costume_from_tracker()
+            else:
+                self._leave_costume_view()
+            self._update_status()
+            return
         self._set_manual(False, resync=True)
 
     def _open_source_url(self) -> None:
@@ -928,6 +1598,8 @@ class GuideWindow(QWidget):
         th.failed.connect(self._on_refresh_failed)
         self._refresh_thread = th
         th.start()
+        # 同时检查/刷新角色图鉴（启动时增量、手动刷新时全量重抓）
+        self._start_dex_refresh(force=full)
 
     def _on_refresh_progress(self, msg: str) -> None:
         if self._fetching:
@@ -1085,5 +1757,7 @@ class GuideWindow(QWidget):
         if self._icon_thread is not None and self._icon_thread.isRunning():
             self._icon_thread.stop()
             self._icon_thread.wait(1500)
+        if self._dex_thread is not None and self._dex_thread.isRunning():
+            self._dex_thread.wait(4000)
         self._save_ui_state()
         super().closeEvent(event)

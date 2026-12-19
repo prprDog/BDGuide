@@ -5,6 +5,7 @@ venv/
 data/raw/
 data/guide_cache.json
 data/guide_raw.json
+data/roles_cache.json
 data/ui_state.json
 data/icons/
 samples/*.png

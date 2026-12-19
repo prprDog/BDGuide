@@ -2,12 +2,38 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any, Optional
 
 from .model import SCHEMA_VERSION, Guide
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+def _resolve_project_root() -> Path:
+    """源码运行时为项目根目录；打包成 exe 后为 exe 所在目录（data/ 放在 exe 旁边）。
+
+    若 exe 所在目录不可写（例如装在 Program Files），退回到 %LOCALAPPDATA%\\BD2Guide。
+    """
+    if getattr(sys, "frozen", False):
+        base = Path(sys.executable).resolve().parent
+        try:
+            (base / "data").mkdir(exist_ok=True)
+            probe = base / "data" / ".write_test"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            return base
+        except Exception:
+            fallback = Path(os.environ.get("LOCALAPPDATA") or str(Path.home())) / "BD2Guide"
+            try:
+                fallback.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
+            return fallback
+    return Path(__file__).resolve().parent.parent
+
+
+PROJECT_ROOT = _resolve_project_root()
 DATA_DIR = PROJECT_ROOT / "data"
 CACHE_FILE = DATA_DIR / "guide_cache.json"
 RAW_FILE = DATA_DIR / "guide_raw.json"

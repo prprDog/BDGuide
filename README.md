@@ -32,6 +32,19 @@ start.bat
 :: 或带控制台日志： start_debug.bat
 ```
 
+### 打包成 exe（多文件 onedir，免 Python）
+
+```bat
+:: 一键打包（首次会自动安装 pyinstaller，约 1.5 分钟）
+build_exe.bat
+:: 输出：dist\BD2Guide\BD2Guide.exe（整个 dist\BD2Guide 文件夹一起分发，约 334 MB）
+```
+
+- 打包入口是 `run_app.py`（等价于 `python -m bd2guide`）；模式为 PyInstaller `--onedir --noconsole`（多文件目录版：`BD2Guide.exe` + `_internal\`，启动快、无需解压）。
+- **缓存位置**：exe 运行时 `data\`（攻略缓存、角色图鉴、图标、别名、窗口状态）放在 **exe 同级目录**（首次运行自动创建/抓取）；若 exe 所在目录不可写（如装在 Program Files），自动回退到 `%LOCALAPPDATA%\BD2Guide\data`。源码运行（`start.bat`）仍用项目根目录的 `data\`。
+- 收集了 `rapidocr_onnxruntime` 的模型/配置与 `onnxruntime` DLL；排除了 QtWebEngine/Qml/Quick/Pdf/Multimedia/3D 等未使用的大模块以减小体积。
+- 最终 exe 已实机验证：全新目录首次启动自动抓取攻略 + 88 个角色图鉴 + 下载 59 个图标（`data\` 生成在 exe 旁），检测到游戏角色服装页后自动切到服装攻略视图并识别（海伦娜 · B级偶像 +5，T0/必抽）。
+
 要求：
 
 - Windows 10/11，Python 3.10+（当前开发环境 3.10.5）
@@ -133,6 +146,8 @@ tools/
   grab_window.py     截取游戏窗口客户区（采样用）
   grab_app.py        截取指南窗口（检查界面用）
   game_click.py      向游戏窗口发送真实鼠标/键盘（仅开发采样联调，指南运行时不使用）
+run_app.py           PyInstaller 打包入口
+build_exe.bat        一键打包多文件 exe（dist\BD2Guide\BD2Guide.exe）
 tests/test_core.py   21 个单元测试（不依赖游戏/网络）
 data/                本地缓存与别名（gitignore；含 icons/ 图标缓存、roles_cache.json）
 samples/             实机截图样本（gitignore）

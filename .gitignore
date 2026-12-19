@@ -13,3 +13,7 @@ samples/*.jpg
 samples/ui/
 !samples/README.md
 *.log
+build/
+dist/
+*.spec
+

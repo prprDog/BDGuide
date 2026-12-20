@@ -37,6 +37,8 @@ class TrackerState:
     battle_view: str = ""
     # 当轮检测是否真的读到了 TURN 胶囊（沉浸蒙版用：一旦读不到立即消失，不等平滑宽限）
     turn_live: bool = False
+    # 实时精修/跟踪后的格子角点（4×5 参考坐标，lattice[m][k]；仅 planning 相位有效）
+    battle_lattice: Optional[list] = None
     timestamp: float = field(default_factory=time.time)
     debug: str = ""
 
@@ -64,6 +66,27 @@ class Tracker:
         # 战斗规划画面视角
         self.battle_view = ""
         self.turn_live = False
+        # 格子实时精修/跟踪：按视角保存指数平滑后的格点表（EMA），跨帧稳定
+        self._lattice_ema: dict[str, list] = {}
+        self.battle_lattice: Optional[list] = None
+
+    def _update_lattice(self, view: str, measured: list) -> None:
+        old = self._lattice_ema.get(view)
+        try:
+            if old is None:
+                ema = [[[float(x), float(y)] for x, y in row] for row in measured]
+            else:
+                ema = []
+                for m, row in enumerate(measured):
+                    ema_row = []
+                    for k, pt in enumerate(row):
+                        ox, oy = old[m][k]
+                        ema_row.append([ox * 0.55 + float(pt[0]) * 0.45,
+                                        oy * 0.55 + float(pt[1]) * 0.45])
+                    ema.append(ema_row)
+            self._lattice_ema[view] = ema
+        except Exception:
+            pass
 
     def reset_for_no_window(self, now: Optional[float] = None) -> TrackerState:
         now = now if now is not None else time.time()
@@ -81,6 +104,7 @@ class Tracker:
         self.costume_cand_count = 0
         self.battle_view = ""
         self.turn_live = False
+        self.battle_lattice = None
         self.last_signal_ts = None
         return self._state(now, stage_changed=False, turn_changed=False, entered=False)
 
@@ -101,6 +125,7 @@ class Tracker:
             costume_level=self.costume_level if in_role else None,
             battle_view=self.battle_view if self.phase == "planning" else "",
             turn_live=bool(self.turn_live and self.phase == "planning"),
+            battle_lattice=self.battle_lattice if self.phase == "planning" else None,
             timestamp=now,
             debug=debug,
         )
@@ -192,6 +217,10 @@ class Tracker:
             self.in_tactics = True
             if det.battle_view:
                 self.battle_view = det.battle_view
+            if det.lattice is not None:
+                self._update_lattice(self.battle_view or "3d", det.lattice)
+            # 本帧没检出角标时沿用该视角上次平滑结果（首次则 None → 用内置标定）
+            self.battle_lattice = self._lattice_ema.get(self.battle_view or "3d")
         elif det.title_seen:
             self.phase = "stage_popup" if det.stage is not None else "stage_list"
             self.last_kind = "popup" if det.stage is not None else "list"

@@ -73,11 +73,12 @@ class ImmersionOverlay(QWidget):
         for i, item in enumerate(order_items):
             self._paint_roster_slot(p, item, i, sx, sy)
 
-        # 2) 战场格子：人物站位蒙版（2D / 3D 使用各自的格子几何）
+        # 2) 战场格子：人物站位蒙版（2D / 3D 使用各自的格子几何；优先用实时跟踪的格点表）
         view = payload.get("view") or "3d"
+        lattice = payload.get("lattice")
         if payload.get("grid_ready", True):
             for cell in payload.get("cells") or []:
-                self._paint_cell_mask(p, cell, view, sx, sy)
+                self._paint_cell_mask(p, cell, view, sx, sy, lattice)
 
         # 顶部提示（如攻略未覆盖当前回合）
         notice = payload.get("notice") or ""
@@ -184,15 +185,16 @@ class ImmersionOverlay(QWidget):
                        int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                        _elide(fmm, skill, (tw - aw) * sx))
 
-    def _paint_cell_mask(self, p: QPainter, cell: dict, view: str, sx: float, sy: float) -> None:
+    def _paint_cell_mask(self, p: QPainter, cell: dict, view: str, sx: float, sy: float,
+                         lattice: Optional[list] = None) -> None:
         row, col = int(cell.get("row") or 1), int(cell.get("col") or 1)
         if not (1 <= row <= imm.GRID_ROWS and 1 <= col <= imm.GRID_COLS):
             return
-        quad_ref = imm.cell_quad(view, row, col, shrink=0.90)
+        quad_ref = imm.cell_quad(view, row, col, shrink=0.90, lattice=lattice)
         quad = [QPointF(x * sx, y * sy) for x, y in quad_ref]
         cx = sum(pt.x() for pt in quad) / 4.0
         cy = sum(pt.y() for pt in quad) / 4.0
-        k = imm.cell_scale(view, row, col) * (sx + sy) / 2.0  # 参考单位 → 控件像素
+        k = imm.cell_scale(view, row, col, lattice=lattice) * (sx + sy) / 2.0  # 参考单位 → 控件像素
 
         action_type = cell.get("action_type") or ""
         color = QColor(theme.ACTION_COLORS.get(action_type, theme.ACCENT))

@@ -407,6 +407,41 @@ class TestImmersion(unittest.TestCase):
         self.assertLess(hy1, y0)
         self.assertGreaterEqual(hy0, 520.0)
 
+    def test_refine_lattice_tracks_shifted_grid(self):
+        import numpy as np
+        from bd2guide import immersion as imm
+        # 合成参考分辨率画面 1920×1080：把 2D 默认格点整体平移 (+4, -3) 参考像素后画白色圆点
+        h, w = 1080, 1920
+        frame = np.zeros((h, w, 3), dtype=np.uint8)
+        lat0 = imm.default_lattice("2d")
+        for m in range(4):
+            for k in range(5):
+                px = int(round(lat0[m][k][0] + 4.0))
+                py = int(round(lat0[m][k][1] - 3.0))
+                frame[max(0, py - 1):py + 2, max(0, px - 1):px + 2] = 255
+        lat, info = imm.refine_lattice(frame, "2d")
+        self.assertIsNotNone(lat, info)
+        self.assertGreaterEqual(info["inliers"], 4)
+        # 精修后的格点应与真实（平移后）格点一致
+        self.assertAlmostEqual(lat[0][0][0], lat0[0][0][0] + 4.0, delta=1.5)
+        self.assertAlmostEqual(lat[0][0][1], lat0[0][0][1] - 3.0, delta=1.5)
+        self.assertAlmostEqual(lat[3][4][0], lat0[3][4][0] + 4.0, delta=1.5)
+        self.assertAlmostEqual(lat[3][4][1], lat0[3][4][1] - 3.0, delta=1.5)
+        # 没有任何白色角标 → 拒绝修正（调用方回退到初始标定）
+        empty = np.zeros((h, w, 3), dtype=np.uint8)
+        lat2, info2 = imm.refine_lattice(empty, "2d")
+        self.assertIsNone(lat2)
+
+    def test_lattice_quad_geometry(self):
+        from bd2guide import immersion as imm
+        lat = imm.default_lattice("3d")
+        lat = [[(x + 5.0, y - 3.0) for x, y in row] for row in lat]
+        q_def = imm.cell_quad("3d", 1, 1)
+        q_lat = imm.cell_quad("3d", 1, 1, lattice=lat)
+        self.assertAlmostEqual(q_lat[0][0], q_def[0][0] + 5.0, places=3)
+        self.assertAlmostEqual(q_lat[0][1], q_def[0][1] - 3.0, places=3)
+        self.assertAlmostEqual(imm.cell_scale("3d", 1, 1, lattice=lat), imm.cell_scale("3d", 1, 1), places=2)
+
     def test_detect_battle_view(self):
         import numpy as np
         from bd2guide.immersion import detect_battle_view
@@ -568,6 +603,28 @@ class TestTracker(unittest.TestCase):
         self.assertEqual(st.phase, "planning")
         self.assertEqual(st.battle_view, "3d")
         self.assertTrue(st.turn_live)
+
+    def test_lattice_ema_smoothing(self):
+        from bd2guide import immersion as imm
+        tr = Tracker()
+        base = [[[float(x), float(y)] for (x, y) in row] for row in imm.default_lattice("3d")]
+        shifted = [[[x + 4.0, y - 2.0] for x, y in row] for row in base]
+        t = 12000.0
+        # 首帧直接接受精修结果
+        st = tr.update(RawDetection(turn=1, battle_view="3d", lattice=base), now=t)
+        self.assertIsNotNone(st.battle_lattice)
+        self.assertAlmostEqual(st.battle_lattice[0][0][0], base[0][0][0], places=3)
+        # 第二帧向新观测平滑（EMA 0.55/0.45）
+        st = tr.update(RawDetection(turn=1, battle_view="3d", lattice=shifted), now=t + 0.4)
+        self.assertAlmostEqual(st.battle_lattice[0][0][0], base[0][0][0] + 4.0 * 0.45, places=3)
+        self.assertAlmostEqual(st.battle_lattice[0][0][1], base[0][0][1] - 2.0 * 0.45, places=3)
+        # 某一帧没检出角标（lattice=None）→ 沿用该视角上次结果
+        st = tr.update(RawDetection(turn=1, battle_view="3d"), now=t + 0.8)
+        self.assertAlmostEqual(st.battle_lattice[0][0][0], base[0][0][0] + 4.0 * 0.45, places=3)
+        # 切到未学习过的 2D 视角且本帧没角标 → None（使用内置标定）
+        st = tr.update(RawDetection(turn=1, battle_view="2d"), now=t + 1.2)
+        self.assertEqual(st.battle_view, "2d")
+        self.assertIsNone(st.battle_lattice)
 
 
 if __name__ == "__main__":

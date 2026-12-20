@@ -211,6 +211,7 @@ class GuideWindow(QWidget):
         self.exit_bar: Optional[ImmersionExitBar] = None
         self._imm_payload: Optional[dict] = None
         self._imm_payload_key = None
+        self._imm_lattice_sig = None
         self._imm_icon_serial = 0
 
         self._load_ui_state()
@@ -1821,6 +1822,15 @@ class GuideWindow(QWidget):
         except Exception:
             pass
 
+    @staticmethod
+    def _lattice_sig(lat) -> Optional[tuple]:
+        if not lat:
+            return None
+        try:
+            return tuple(round(float(v), 1) for row in lat for pt in row for v in pt)
+        except Exception:
+            return None
+
     def _refresh_imm_payload(self) -> None:
         st = self.state
         guide = self.guide
@@ -1829,13 +1839,21 @@ class GuideWindow(QWidget):
             guide.version if guide is not None else "",
             self._imm_icon_serial,
         )
-        if key == self._imm_payload_key:
+        lat = st.battle_lattice if st.phase == "planning" else None
+        sig = self._lattice_sig(lat)
+        if key != self._imm_payload_key:
+            self._imm_payload_key = key
+            self._imm_payload = self._build_imm_payload()
+            self._imm_lattice_sig = sig
+            if self.overlay is not None:
+                self.overlay.set_payload(self._imm_payload)
             return
-        self._imm_payload_key = key
-        payload = self._build_imm_payload()
-        self._imm_payload = payload
-        if self.overlay is not None:
-            self.overlay.set_payload(payload)
+        # 同一回合内格子跟踪平滑更新（EMA 每帧可能有细微变化）→ 轻量刷新蒙版里的格点表
+        if self._imm_payload is not None and sig != self._imm_lattice_sig:
+            self._imm_lattice_sig = sig
+            self._imm_payload["lattice"] = lat
+            if self.overlay is not None:
+                self.overlay.set_payload(self._imm_payload)
 
     def _build_imm_payload(self) -> Optional[dict]:
         """由当前追踪状态 + 攻略数据生成蒙版内容（只在回合/关卡/视角/图标变化时重建）。"""
@@ -1886,6 +1904,7 @@ class GuideWindow(QWidget):
             "view": view,
             "cells": cells,
             "order": order_items,
+            "lattice": st.battle_lattice,  # 实时精修/跟踪的格点表；None 时蒙版用内置标定
             "grid_ready": True,
             "notice": "",
         }

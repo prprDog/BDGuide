@@ -49,8 +49,9 @@ start.bat
 
 仓库 [prprDog/BDGuide](https://github.com/prprDog/BDGuide) 已配置 GitHub Actions：每次 `push` / Pull Request 会自动运行单元测试并打包 Windows 便携版。
 
-- 打开仓库 **Actions** 页面 → 最新一次成功的 `Build Windows Portable EXE` 运行 → 页面底部 **Artifacts** 下载 `BD2Guide-windows-x64`（zip）。
-- 解压后运行 `BD2Guide.exe` 即可，无需安装 Python；首次启动会在 exe 同目录创建 `data/` 并自动抓取攻略与角色图鉴。
+- **Releases 下载**：每次推送到 `master` 会自动创建/更新 [Latest Build](https://github.com/prprDog/BDGuide/releases/tag/latest) 发布页，并附带 `BD2Guide-windows-x64.zip`；推送 `v*` 标签（如 `v1.0.0`）会发布对应版本 Release。
+- 打开仓库 **Actions** 页面 → 最新一次成功的 `Build Windows Portable EXE` 运行 → 页面底部 **Artifacts** 也可下载 `BD2Guide-windows-x64` / `BD2Guide-windows-x64-zip`。
+- 解压 `BD2Guide-windows-x64.zip` 后运行 `BD2Guide.exe` 即可，无需安装 Python；首次启动会在 exe 同目录创建 `data/` 并自动抓取攻略与角色图鉴。
 - 工作流文件：`.github/workflows/build.yml`。
 
 ### 打包成 exe（多文件 onedir，免 Python）

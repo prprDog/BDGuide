@@ -34,6 +34,8 @@ class TrackerState:
     # 角色服装展示页（phase == "role_screen" 时有效）
     costume_title: str = ""
     costume_level: Optional[int] = None
+    # 服装页当前选中的是「技能」页签（简介/台词/皮肤/SD 页签为 False → 沉浸标签隐藏）
+    costume_skill_tab: bool = False
     # 战斗规划画面视角（phase == "planning" 时有效）："2d" / "3d"
     battle_view: str = ""
     # 当轮检测是否真的读到了 TURN 胶囊（沉浸蒙版用：一旦读不到立即消失，不等平滑宽限）
@@ -62,6 +64,7 @@ class Tracker:
         # 角色服装展示页
         self.costume_title = ""
         self.costume_level: Optional[int] = None
+        self.costume_skill_tab = False
         self.costume_cand: Optional[tuple[str, Optional[int]]] = None
         self.costume_cand_count = 0
         # 战斗规划画面视角
@@ -81,6 +84,7 @@ class Tracker:
         self.stage_cand_count = 0
         self.costume_title = ""
         self.costume_level = None
+        self.costume_skill_tab = False
         self.costume_cand = None
         self.costume_cand_count = 0
         self.battle_view = ""
@@ -104,6 +108,7 @@ class Tracker:
             entered_tactics=entered,
             costume_title=self.costume_title if in_role else "",
             costume_level=self.costume_level if in_role else None,
+            costume_skill_tab=bool(in_role and self.costume_skill_tab),
             battle_view=self.battle_view if self.phase == "planning" else "",
             turn_live=bool(self.turn_live and self.phase == "planning"),
             role_live=bool(in_role and self.role_live_ts is not None
@@ -194,6 +199,8 @@ class Tracker:
         self.turn_live = det.turn is not None
         if det.role_marker:
             self.role_live_ts = now
+            # 页签切换（技能 ↔ 简介/台词/皮肤/SD）即时生效，不等标题稳定
+            self.costume_skill_tab = bool(det.costume_skill_tab)
         if det.turn is not None:
             self.phase = "planning"
             self.last_kind = "planning"

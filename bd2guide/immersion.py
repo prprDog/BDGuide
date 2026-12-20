@@ -770,6 +770,43 @@ def costume_panel_top(total_h: float) -> float:
     return max(float(COSTUME_PANEL["y_min"]),
                float(COSTUME_PANEL["bottom"]) - float(total_h))
 
+
+# 服装页右栏顶部页签行：「技能」始终是最左一个（后面依次 简介/台词/皮肤/SD）。
+# 选中时文字亮白（灰度 >190 像素多）+ 文字下方有一条亮色选中下划线（参考 y≈161）；
+# 切到 简介/台词/皮肤/SD 等其它页签时该区域整体变暗（实测 max≈125，无下划线）。
+_SKILL_TAB_TEXT = (1300, 104, 1410, 144)   # 参考坐标 x1, y1, x2, y2（技能文字区）
+_SKILL_TAB_LINE = (1300, 150, 1410, 174)   # 参考坐标 x1, y1, x2, y2（选中下划线区）
+
+
+def is_costume_skill_tab(frame_bgr) -> bool:
+    """判断角色服装页右栏当前是否选中「技能」页签（仅据该页签区域亮度/下划线）。
+
+    实测 1837×1037：选中时文字亮像素（>190）~380、下划线行亮像素（>150）67；
+    切到 简介 时文字 max=125、下划线区 max=19（亮像素均为 0）→ 阈值取 60 / 16 很宽松。
+    """
+    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
+        return False
+    try:
+        import cv2
+        arr = frame_bgr
+        gray = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY) if getattr(arr, "ndim", 3) == 3 else arr
+        H, W = gray.shape[:2]
+        sx, sy = W / REF_W, H / REF_H
+
+        def _count(box, thr: int) -> int:
+            x1, y1, x2, y2 = box
+            ax1, ax2 = max(0, int(x1 * sx)), min(W, int(x2 * sx))
+            ay1, ay2 = max(0, int(y1 * sy)), min(H, int(y2 * sy))
+            if ax2 - ax1 < 6 or ay2 - ay1 < 4:
+                return 0
+            return int((gray[ay1:ay2, ax1:ax2] > thr).sum())
+
+        text_lit = _count(_SKILL_TAB_TEXT, 190)
+        line_lit = _count(_SKILL_TAB_LINE, 150)
+        return line_lit >= 16 or text_lit >= 60
+    except Exception:
+        return False
+
 _GRADE_COLORS = {
     "T0": "#e05d5d", "T0.5": "#e07b4f", "T1": "#f2b350", "T1.5": "#f2b350",
     "T2": "#6aaef5", "T2.5": "#6aaef5", "T3": "#8ea2bc",

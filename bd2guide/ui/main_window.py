@@ -1883,7 +1883,7 @@ class GuideWindow(QWidget):
         dex = self.dex
         key = (
             st.phase, st.stage, st.turn, st.battle_view, st.turn_live,
-            st.costume_title, st.costume_level, st.role_live,
+            st.costume_title, st.costume_level, st.role_live, st.costume_skill_tab,
             (dex.synced_at, len(dex.roles)) if dex is not None else ("", 0),
             guide.version if guide is not None else "",
             self._imm_icon_serial,
@@ -1937,8 +1937,9 @@ class GuideWindow(QWidget):
     def _build_imm_payload(self) -> Optional[dict]:
         """由当前追踪状态 + 攻略数据生成蒙版内容（只在回合/关卡/视角/图标/服装变化时重建）。"""
         st = self.state
-        # 角色服装展示页：右侧空白区简略服饰信息标签（未匹配/无数据返回 None → 不显示蒙版）
-        if st.phase == "role_screen" and st.role_live:
+        # 角色服装展示页：仅「技能」页签显示右侧空白区简略服饰信息标签；
+        # 简介/台词/皮肤/SD 等其它页签（costume_skill_tab=False）以及未匹配/无数据时不显示蒙版
+        if st.phase == "role_screen" and st.role_live and st.costume_skill_tab:
             return self._build_costume_imm_payload()
         guide = self.guide
         if guide is None or st.phase != "planning" or not st.turn_live \

@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-from ..immersion import GRID_TRACK, detect_battle_view
+from ..immersion import GRID_TRACK, detect_battle_view, is_costume_skill_tab
 from ..roledex import parse_costume_title
 from .ocr import RecOCR
 
@@ -51,6 +51,8 @@ class RawDetection:
     role_marker: bool = False
     costume_title: str = ""
     costume_level: Optional[int] = None
+    # 服装页右栏当前是否选中「技能」页签（简介/台词/皮肤/SD 页签为 False）
+    costume_skill_tab: bool = False
     # 战斗规划画面视角："2d"（俯视网格）或 "3d"（透视场景）
     battle_view: str = ""
     texts: dict[str, str] = field(default_factory=dict)
@@ -189,6 +191,8 @@ class Detector:
             det.texts["marker"] = f"{mtext}({mscore:.2f})"
             if mscore >= 0.45 and ("服装" in mtext or "服裝" in mtext or "选择" in mtext):
                 det.role_marker = True
+                # 只有「技能」页签才显示沉浸标签（简介/台词/皮肤/SD 页签隐藏）
+                det.costume_skill_tab = is_costume_skill_tab(frame_bgr)
                 ttext, tscore = self._read(frame_bgr, "costume_title", sx, sy)
                 det.texts["costume"] = f"{ttext}({tscore:.2f})"
                 if tscore >= 0.35:

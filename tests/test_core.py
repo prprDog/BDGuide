@@ -531,6 +531,35 @@ class TestImmersion(unittest.TestCase):
         # 极端高面板不会跑出右栏上方
         self.assertEqual(imm.costume_panel_top(900.0), p["y_min"])
 
+    def test_costume_skill_tab_detect(self):
+        """服装页「技能」页签选中检测：亮白文字 + 选中下划线；切到其它页签区域变暗。"""
+        import numpy as np
+        from bd2guide import immersion as imm
+        h, w = 1037, 1837
+        sx, sy = w / imm.REF_W, h / imm.REF_H
+        base = np.full((h, w, 3), 18, dtype=np.uint8)
+        self.assertFalse(imm.is_costume_skill_tab(base))
+        self.assertFalse(imm.is_costume_skill_tab(None))
+        tx1, ty1, tx2, ty2 = imm._SKILL_TAB_TEXT
+        lx1, ly1, lx2, ly2 = imm._SKILL_TAB_LINE
+        # 选中：亮白文字块 + 文字下方亮色选中下划线
+        frame = base.copy()
+        frame[int((ty1 + 8) * sy):int((ty2 - 8) * sy), int((tx1 + 25) * sx):int((tx2 - 25) * sx)] = 235
+        frame[int(161 * sy):int(163 * sy), int((lx1 + 15) * sx):int((lx2 - 20) * sx)] = 211
+        self.assertTrue(imm.is_costume_skill_tab(frame))
+        self.assertTrue(imm.is_costume_skill_tab(frame[:, :, 0]))  # 灰度输入也支持
+        # 只有亮文字或只有下划线 → 仍判选中
+        only_text = base.copy()
+        only_text[int((ty1 + 8) * sy):int((ty2 - 8) * sy), int((tx1 + 25) * sx):int((tx2 - 25) * sx)] = 235
+        self.assertTrue(imm.is_costume_skill_tab(only_text))
+        only_line = base.copy()
+        only_line[int(161 * sy):int(163 * sy), int((lx1 + 15) * sx):int((lx2 - 20) * sx)] = 211
+        self.assertTrue(imm.is_costume_skill_tab(only_line))
+        # 切到 简介/台词/皮肤/SD 等页签：该区域变暗（灰字 max≈125、无下划线）→ 不选中
+        dim = base.copy()
+        dim[int((ty1 + 8) * sy):int((ty2 - 8) * sy), int((tx1 + 25) * sx):int((tx2 - 25) * sx)] = 120
+        self.assertFalse(imm.is_costume_skill_tab(dim))
+
 
 class TestTracker(unittest.TestCase):
     def test_full_flow(self):
@@ -681,6 +710,36 @@ class TestTracker(unittest.TestCase):
         st = tr.update(RawDetection(turn=1), now=t + 3.0)
         self.assertEqual(st.phase, "planning")
         self.assertFalse(st.role_live)
+
+    def test_costume_skill_tab_tracker(self):
+        """服装页只有在「技能」页签才保留 costume_skill_tab=True（沉浸标签据此显示/隐藏）。"""
+        tr = Tracker()
+        t = 30000.0
+        st = tr.update(RawDetection(role_marker=True, costume_title="专家", costume_level=5,
+                                    costume_skill_tab=True), now=t)
+        self.assertEqual(st.phase, "role_screen")
+        self.assertTrue(st.role_live)
+        self.assertTrue(st.costume_skill_tab)
+        # 切到简介/台词/皮肤/SD 页签（仍在服装页 role_marker=True，但技能页签未选中）→ 立即 False
+        st = tr.update(RawDetection(role_marker=True, costume_title="专家", costume_level=5,
+                                    costume_skill_tab=False), now=t + 0.5)
+        self.assertEqual(st.phase, "role_screen")
+        self.assertTrue(st.role_live)
+        self.assertFalse(st.costume_skill_tab)
+        # 切回技能页签 → 立即恢复 True
+        st = tr.update(RawDetection(role_marker=True, costume_title="专家", costume_level=5,
+                                    costume_skill_tab=True), now=t + 1.0)
+        self.assertTrue(st.costume_skill_tab)
+        # OCR 偶发丢帧（无 role_marker）在短宽限内保持上次页签状态；role_live 仍在
+        st = tr.update(RawDetection(), now=t + 1.4)
+        self.assertTrue(st.role_live)
+        self.assertTrue(st.costume_skill_tab)
+        # 离开服装页超过短宽限 → role_live False
+        st = tr.update(RawDetection(), now=t + 2.4)
+        self.assertFalse(st.role_live)
+        # 无窗口时清零
+        st = tr.reset_for_no_window(now=t + 3.0)
+        self.assertFalse(st.costume_skill_tab)
 
     def test_battle_view_in_planning(self):
         tr = Tracker()

@@ -560,6 +560,241 @@ class TestImmersion(unittest.TestCase):
         dim[int((ty1 + 8) * sy):int((ty2 - 8) * sy), int((tx1 + 25) * sx):int((tx2 - 25) * sx)] = 120
         self.assertFalse(imm.is_costume_skill_tab(dim))
 
+    def test_role_filter_resolver_colors_state(self):
+        """角色名 OCR 文本匹配、筛选条件→多层颜色、RoleScanState 换页清空与过期写入拒绝。"""
+        from types import SimpleNamespace
+        from bd2guide import role_filter as rf
+        names = ("黎维塔", "卡森", "辛西亚", "达非", "神圣悠丝缇亚", "英格利得", "君特")
+        dex = SimpleNamespace(roles=[SimpleNamespace(name=n) for n in names])
+        self.assertEqual(rf.resolve_role_name(dex, "黎维塔·"), "黎维塔")       # 尾部噪声
+        self.assertEqual(rf.resolve_role_name(dex, "卡森”"), "卡森")
+        self.assertEqual(rf.resolve_role_name(dex, "東卡森"), "卡森")          # 前缀噪声 → 包含
+        self.assertEqual(rf.resolve_role_name(dex, "辛西业"), "辛西亚")        # OCR 错 1 字 → 模糊
+        self.assertEqual(rf.resolve_role_name(dex, "神圣悠丝缇亚"), "神圣悠丝缇亚")
+        self.assertIsNone(rf.resolve_role_name(dex, "Lv.100"))
+        self.assertIsNone(rf.resolve_role_name(dex, ""))
+        self.assertIsNone(rf.resolve_role_name(None, "黎维塔"))
+        # 筛选颜色：物理红/魔法蓝；输出橙/辅助绿/生命c紫；按条件顺序
+        r = SimpleNamespace(attack_type="物理", role_position="辅助")
+        self.assertEqual(rf.role_filter_colors(r, {"physical", "support", "magic", "tank"}),
+                         ["#ff5252", "#4fd69c"])
+        self.assertEqual(rf.role_filter_colors(r, set()), [])
+        r2 = SimpleNamespace(attack_type="魔法", role_position="生命c")
+        self.assertEqual(rf.role_filter_colors(r2, {"magic", "tank"}), ["#3fa9ff", "#b07cff"])
+        self.assertEqual(rf.role_filter_colors(r2, {"physical", "output"}), [])
+        # 共享状态
+        st = rf.RoleScanState()
+        v0 = st.version
+        st.set_active_page("grid")
+        self.assertEqual(st.version, v0 + 1)
+        self.assertTrue(st.set_cards("grid", [{"bbox": (0, 0, 10, 10), "role": "达非"}]))
+        _p, cards, ver = st.snapshot("grid")
+        self.assertEqual(len(cards), 1)
+        self.assertGreater(ver, v0 + 1)
+        # 换页（grid → detail）：清空旧卡片；旧页的 set_cards 被拒绝
+        st.set_active_page("detail")
+        self.assertFalse(st.set_cards("grid", []))
+        _p, cards, _v = st.snapshot("detail")
+        self.assertEqual(cards, [])
+        st.clear()
+        self.assertEqual(st.active_page, "")
+
+    def test_role_scroll_offset_tracking(self):
+        """滚动实时跟踪：锚点位移估计 dy、RoleScanState 偏移平移/隐藏旧框/新扫描重置。"""
+        from bd2guide import role_filter as rf
+        rows_a = [(265.0, 283.0), (480.0, 498.0), (694.0, 712.0), (908.0, 926.0)]
+        rows_b = [(r[0] - 28.0, r[1] - 28.0) for r in rows_a]
+        # 相邻帧小位移（滚动跟随按帧增量估计）
+        self.assertAlmostEqual(rf.estimate_scroll_dy(rows_a, rows_b), -28.0, delta=0.8)
+        # 部分行滚出画面（4 行 → 3 行）仍准确
+        rows_c = [(302.0, 320.0), (517.0, 535.0), (731.0, 749.0)]
+        self.assertAlmostEqual(rf.estimate_scroll_dy(rows_a, rows_c), 37.0, delta=0.8)
+        # 无锚点/完全无重叠 → None
+        self.assertIsNone(rf.estimate_scroll_dy([], rows_c))
+        self.assertIsNone(rf.estimate_scroll_dy([(100.0, 118.0)], [(500.0, 518.0)]))
+        # 竖列头像锚点 (cy, top, bot) 同样适用
+        pa = [(300.0, 274.0, 326.0), (407.0, 381.0, 433.0)]
+        ca = [(355.0, 329.0, 381.0), (462.0, 436.0, 488.0)]
+        self.assertAlmostEqual(rf.estimate_scroll_dy(pa, ca), 55.0, delta=0.8)
+
+        # 状态：偏移平移 bbox；<0.4 不递增 version；lost 隐藏旧卡片直到新扫描提交
+        st = rf.RoleScanState()
+        st.set_active_page("grid")
+        st.set_cards("grid", [{"bbox": (764.0, 100.0, 870.0, 305.0), "role": "达非"}])
+        v0 = st.version
+        _p, cards, _v = st.snapshot("grid")
+        self.assertEqual(cards[0]["bbox"][1], 100.0)
+        st.update_offset("grid", 37.0)
+        self.assertEqual(st.version, v0 + 1)
+        _p, cards, _v = st.snapshot("grid")
+        self.assertEqual(cards[0]["bbox"][1], 137.0)
+        self.assertEqual(cards[0]["bbox"][3], 342.0)
+        st.update_offset("grid", 37.2)  # 微小变化不刷新
+        self.assertEqual(st.version, v0 + 1)
+        st.update_offset("grid", None)  # 失去对应 → 隐藏旧卡片
+        self.assertEqual(st.version, v0 + 2)
+        _p, cards, _v = st.snapshot("grid")
+        self.assertEqual(cards, [])
+        st.update_offset("grid", 12.0)  # lost 后数值偏移不会复活旧框
+        self.assertEqual(st.version, v0 + 2)
+        _p, cards, _v = st.snapshot("grid")
+        self.assertEqual(cards, [])
+        # 新扫描结果提交：恢复显示、偏移归零
+        st.set_cards("grid", [{"bbox": (764.0, 500.0, 870.0, 705.0), "role": "卡森"}])
+        _p, cards, _v = st.snapshot("grid")
+        self.assertEqual(cards[0]["role"], "卡森")
+        self.assertEqual(cards[0]["bbox"][1], 500.0)
+        # 其它页的 offset 不影响本页
+        st.update_offset("detail", 50.0)
+        _p, cards, _v = st.snapshot("grid")
+        self.assertEqual(cards[0]["bbox"][1], 500.0)
+
+    def test_role_costume_priority(self):
+        """筛选服装属性优先：服装定位非空覆盖角色定位；服装名 OCR 文本→该角色服装匹配。"""
+        import numpy as np
+        from types import SimpleNamespace
+        from bd2guide import role_filter as rf
+        role = SimpleNamespace(attack_type="物理", role_position="输出")
+        sup = SimpleNamespace(name="救赎之手", position="辅助")
+        none_pos = SimpleNamespace(name="专家", position="")
+        # 服装定位（辅助）优先于角色定位（输出）：勾辅助命中、勾输出不命中
+        self.assertEqual(rf.role_filter_colors(role, {"support"}, costume=sup), ["#4fd69c"])
+        self.assertEqual(rf.role_filter_colors(role, {"output"}, costume=sup), [])
+        self.assertEqual(rf.role_filter_colors(role, {"physical", "support"}, costume=sup),
+                         ["#ff5252", "#4fd69c"])
+        # 服装无定位属性 → 回退角色定位（输出）
+        self.assertEqual(rf.role_filter_colors(role, {"output"}, costume=none_pos), ["#ffa640"])
+        self.assertEqual(rf.role_filter_colors(role, {"output"}, costume=None), ["#ffa640"])
+        self.assertEqual(rf.role_filter_colors(role, {"support"}, costume=none_pos), [])
+        # 服装名 OCR 文本 → 该角色的服装（截断/前后噪声容忍，仅限本角色服装集合）
+        role_w = SimpleNamespace(name="威廉明娜", attack_type="物理", role_position="输出", costumes=[
+            SimpleNamespace(name="银雪凝光女王", position=""),
+            SimpleNamespace(name="钢铁君主", position="辅助"),
+            SimpleNamespace(name="水上乐园女王", position="辅助"),
+        ])
+        self.assertEqual(rf.match_role_costume(role_w, "银雪凝光…").name, "银雪凝光女王")
+        self.assertEqual(rf.match_role_costume(role_w, "钢铁君主").name, "钢铁君主")
+        self.assertIsNone(rf.match_role_costume(role_w, "不存在服装"))
+        self.assertIsNone(rf.match_role_costume(role_w, ""))
+        # 网格扫描可选读服装名（read_costume_fn）：卡片数据带 costume 文本
+        H, W = 1037, 1837
+        sx, sy = W / rf.REF_W, H / rf.REF_H
+        frame = np.full((H, W, 3), 20, dtype=np.uint8)
+        gx0, gp = rf.ROLE_GRID["x0"], rf.ROLE_GRID["col_pitch"]
+        rt = 300.0
+        for i in range(9):
+            cx = gx0 + i * gp
+            frame[int((rt - 150) * sy):int((rt - 20) * sy), int(cx * sx):int((cx + 100) * sx)] = (40, 90, 150)
+            frame[int((rt + 1) * sy):int((rt + 17) * sy), int((cx + 12) * sx):int((cx + 88) * sx)] = (235, 235, 235)
+            frame[int((rt - 17) * sy):int((rt - 11) * sy), int((cx + 20) * sx):int((cx + 80) * sx)] = (200, 200, 200)
+        gdex = SimpleNamespace(roles=[SimpleNamespace(name="威廉明娜")])
+        ccalls = []
+
+        def read_name(img):
+            return ("威廉明娜", 0.95)
+
+        def read_costume(img):
+            ccalls.append(img.shape)
+            return ("银雪凝光…", 0.9)
+
+        cards = rf.scan_role_grid_names(frame, read_name, rf.make_role_resolver(gdex),
+                                        read_costume_fn=read_costume)
+        self.assertGreaterEqual(len(cards), 1)
+        self.assertEqual(cards[0]["role"], "威廉明娜")
+        self.assertTrue(any(c["costume"] == "银雪凝光…" for c in cards))
+        self.assertGreaterEqual(len(ccalls), 1)
+        cards2 = rf.scan_role_grid_names(frame, read_name, rf.make_role_resolver(gdex))
+        self.assertTrue(all(c["costume"] == "" for c in cards2))
+        # need_costume_ocr：仅混合角色需读服装名（全空/全同一定位都不需要）
+        self.assertTrue(rf.need_costume_ocr(role_w))  # 含空 + 辅助混合
+        sup_only = SimpleNamespace(costumes=[SimpleNamespace(name="a", position="辅助"),
+                                             SimpleNamespace(name="b", position="辅助")])
+        none_pos_role = SimpleNamespace(costumes=[SimpleNamespace(name="a", position=""),
+                                                  SimpleNamespace(name="b", position="")])
+        self.assertFalse(rf.need_costume_ocr(sup_only))
+        self.assertFalse(rf.need_costume_ocr(none_pos_role))
+        self.assertTrue(rf.need_costume_ocr(None))
+        # 恒定服装定位（全辅助）不必 OCR 服装名也按服装属性；角色定位（输出）被覆盖
+        fixed = SimpleNamespace(attack_type="物理", role_position="输出", costumes=sup_only.costumes)
+        self.assertEqual(rf.role_filter_colors(fixed, {"support"}, costume=None), ["#4fd69c"])
+        self.assertEqual(rf.role_filter_colors(fixed, {"output"}, costume=None), [])
+
+    def test_role_grid_and_detail_detect(self):
+        """合成帧：更换角色网格名字行检测+卡片框；详情竖列头像块检测+名字框。"""
+        import numpy as np
+        from types import SimpleNamespace
+        from bd2guide import role_filter as rf
+        H, W = 1037, 1837
+        sx, sy = W / rf.REF_W, H / rf.REF_H
+        # ---- 更换角色网格：两行卡片 + 名字白字带 + Lv 小条 ----
+        frame = np.full((H, W, 3), 20, dtype=np.uint8)
+
+        def fill_ref(x1, y1, x2, y2, color):
+            frame[max(0, int(y1 * sy)):min(H, int(y2 * sy)),
+                  max(0, int(x1 * sx)):min(W, int(x2 * sx))] = color
+
+        gx0, gp, gw = rf.ROLE_GRID["x0"], rf.ROLE_GRID["col_pitch"], rf.ROLE_GRID["col_w"]
+        pitch = rf.ROLE_GRID["row_pitch"]
+        row_tops = [250.0, 250.0 + pitch]
+        for rt in row_tops:
+            fill_ref(gx0, rt - 150, gx0 + 9 * gp, rt - 20, (40, 90, 150))  # 卡片图片彩块
+            for i in range(9):
+                cx = gx0 + i * gp
+                fill_ref(cx + 12, rt + 1, cx + 88, rt + 17, (235, 235, 235))   # 白色角色名行
+                fill_ref(cx + 20, rt + 24, cx + 80, rt + 33, (240, 220, 150))  # 黄色 Lv 行（应被过滤）
+        rows = rf.detect_role_grid_rows(frame)
+        # 按固定行距补全视口内全部行（如 250, 464.4, 678.8, 893.2）
+        self.assertGreaterEqual(len(rows), 2, rows)
+        self.assertAlmostEqual(rows[0][0], 250.0, delta=2.0)
+        self.assertAlmostEqual(rows[1][0], 250.0 + pitch, delta=2.0)
+        for i in range(1, len(rows)):
+            self.assertAlmostEqual(rows[i][0] - rows[i - 1][0], pitch, delta=2.0)
+
+        grid_names = ["黎维塔", "达非", "斐杰", "卡森", "君特", "艾玛", "莎美", "威格", "罗安"]
+        gdex = SimpleNamespace(roles=[SimpleNamespace(name=n) for n in grid_names])
+        calls = []
+
+        def read_fn(img):
+            calls.append(img.shape)
+            idx = (len(calls) - 1) % 9
+            return (grid_names[idx] + ("·" if idx == 0 else ""), 0.95)
+
+        cards = rf.scan_role_grid_names(frame, read_fn, rf.make_role_resolver(gdex))
+        self.assertEqual(len(cards), len(rows) * 9)
+        self.assertEqual(cards[0]["role"], "黎维塔")
+        self.assertEqual(cards[9]["role"], "黎维塔")
+        x1, y1, x2, y2 = cards[0]["bbox"]
+        self.assertAlmostEqual(x1, gx0, delta=1.0)
+        self.assertAlmostEqual(x2 - x1, gw, delta=1.0)
+        self.assertAlmostEqual(y1, rows[0][0] + rf.ROLE_GRID["card_top_dy"], delta=5.0)
+        self.assertLessEqual(cards[-1]["bbox"][3], rf.ROLE_GRID["viewport"][3] + 0.01)
+
+        # ---- 角色详情：左侧竖列头像亮块 + 名字 ----
+        frame2 = np.full((H, W, 3), 18, dtype=np.uint8)
+
+        def fill2(x1, y1, x2, y2, color):
+            frame2[max(0, int(y1 * sy)):min(H, int(y2 * sy)),
+                   max(0, int(x1 * sx)):min(W, int(x2 * sx))] = color
+
+        cys = [300.0, 407.0, 514.0]
+        for cy in cys:
+            fill2(rf.ROLE_LIST["cx"] - 28, cy - 26, rf.ROLE_LIST["cx"] + 28, cy + 26, (190, 170, 160))
+        avs = rf.detect_role_detail_avatars(frame2)
+        self.assertEqual(len(avs), 3, avs)
+        for got, want in zip([a[0] for a in avs], cys):
+            self.assertAlmostEqual(got, want, delta=4.0)
+        lst_names = ["弗雷德", "辛西亚", "莉西安"]
+        ldex = SimpleNamespace(roles=[SimpleNamespace(name=n) for n in lst_names])
+        calls2 = []
+
+        def read_fn2(img):
+            calls2.append(img.shape)
+            return (lst_names[(len(calls2) - 1) % 3], 0.95)
+
+        cards2 = rf.scan_role_detail_names(frame2, read_fn2, rf.make_role_resolver(ldex))
+        self.assertEqual([c["role"] for c in cards2], lst_names)
+        self.assertLessEqual(cards2[-1]["bbox"][3], rf.ROLE_LIST["viewport"][3] + 0.01)
+
 
 class TestTracker(unittest.TestCase):
     def test_full_flow(self):
@@ -740,6 +975,39 @@ class TestTracker(unittest.TestCase):
         # 无窗口时清零
         st = tr.reset_for_no_window(now=t + 3.0)
         self.assertFalse(st.costume_skill_tab)
+
+    def test_role_page_flow(self):
+        """角色界面页面状态：更换角色网格页 / 角色详情页（含服装页），宽容丢帧、切其它页立即失效。"""
+        tr = Tracker()
+        t = 40000.0
+        st = tr.update(RawDetection(role_grid=True), now=t)
+        self.assertEqual(st.role_page, "grid")
+        self.assertEqual(st.phase, "not_in_tactics")
+        # OCR 偶发丢帧：0.8s 宽限内保持
+        st = tr.update(RawDetection(), now=t + 0.5)
+        self.assertEqual(st.role_page, "grid")
+        # 超过宽限仍无角色页信号 → 失效
+        st = tr.update(RawDetection(), now=t + 1.0)
+        self.assertEqual(st.role_page, "")
+        # 角色详情页（信息/服装/装备/谈心 任一页签）
+        st = tr.update(RawDetection(role_detail=True), now=t + 1.3)
+        self.assertEqual(st.role_page, "detail")
+        # 服装展示页同时带 role_marker + role_detail + 技能页签
+        st = tr.update(RawDetection(role_marker=True, role_detail=True, costume_title="专家",
+                                    costume_level=5, costume_skill_tab=True), now=t + 1.6)
+        self.assertEqual(st.role_page, "detail")
+        self.assertEqual(st.phase, "role_screen")
+        self.assertTrue(st.role_live)
+        self.assertTrue(st.costume_skill_tab)
+        # 切到规划画面等明确其它页面 → 角色页立即失效
+        st = tr.update(RawDetection(turn=1), now=t + 1.8)
+        self.assertEqual(st.role_page, "")
+        self.assertEqual(st.phase, "planning")
+        # 再回角色网格页；无窗口时清零
+        st = tr.update(RawDetection(role_grid=True), now=t + 2.0)
+        self.assertEqual(st.role_page, "grid")
+        st = tr.reset_for_no_window(now=t + 2.1)
+        self.assertEqual(st.role_page, "")
 
     def test_battle_view_in_planning(self):
         tr = Tracker()

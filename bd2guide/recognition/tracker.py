@@ -17,6 +17,7 @@ from .detector import RawDetection
 GRACE = 2.5  # 页面切换过渡的宽限时间（秒）
 BATTLE_HOLD = 120.0  # 进入战斗后保持“in tactics”上下文的最长时间（秒）
 ROLE_LIVE_GRACE = 1.2  # 服装页标记的短宽限：容忍 OCR 偶发丢帧（避免蒙版闪烁），离开页面约 1.2s 内隐藏
+ROLE_PAGE_GRACE = 0.8  # 角色界面（更换角色网格/角色详情）识别的短宽限；切到明确其它页面立即失效
 
 
 @dataclass
@@ -42,6 +43,8 @@ class TrackerState:
     turn_live: bool = False
     # 近期是否检测到角色服装页标记（带短宽限；沉浸模式的服装标签据此显示/隐藏）
     role_live: bool = False
+    # 角色界面页面：""（不在）/ "grid"（更换角色网格）/ "detail"（角色详情页）
+    role_page: str = ""
     timestamp: float = field(default_factory=time.time)
     debug: str = ""
 
@@ -71,6 +74,8 @@ class Tracker:
         self.battle_view = ""
         self.turn_live = False
         self.role_live_ts: Optional[float] = None
+        self.role_page = ""
+        self.role_page_ts: Optional[float] = None
 
     def reset_for_no_window(self, now: Optional[float] = None) -> TrackerState:
         now = now if now is not None else time.time()
@@ -90,6 +95,8 @@ class Tracker:
         self.battle_view = ""
         self.turn_live = False
         self.role_live_ts = None
+        self.role_page = ""
+        self.role_page_ts = None
         self.last_signal_ts = None
         return self._state(now, stage_changed=False, turn_changed=False, entered=False)
 
@@ -113,6 +120,12 @@ class Tracker:
             turn_live=bool(self.turn_live and self.phase == "planning"),
             role_live=bool(in_role and self.role_live_ts is not None
                            and (now - self.role_live_ts) <= ROLE_LIVE_GRACE),
+            role_page=(
+                self.role_page
+                if (self.role_page and self.role_page_ts is not None
+                    and (now - self.role_page_ts) <= ROLE_PAGE_GRACE)
+                else ""
+            ),
             timestamp=now,
             debug=debug,
         )
@@ -201,6 +214,16 @@ class Tracker:
             self.role_live_ts = now
             # 页签切换（技能 ↔ 简介/台词/皮肤/SD）即时生效，不等标题稳定
             self.costume_skill_tab = bool(det.costume_skill_tab)
+        # ---- 角色界面页面（更换角色网格 / 角色详情页）----
+        if det.turn is not None or det.title_seen or det.stage is not None:
+            # 明确切到其它页面（规划画面/关卡列表/选关弹窗）：角色界面立即失效
+            self.role_page_ts = None
+        elif det.role_grid:
+            self.role_page = "grid"
+            self.role_page_ts = now
+        elif det.role_detail:
+            self.role_page = "detail"
+            self.role_page_ts = now
         if det.turn is not None:
             self.phase = "planning"
             self.last_kind = "planning"

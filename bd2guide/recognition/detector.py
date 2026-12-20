@@ -29,6 +29,10 @@ ROIS: dict[str, tuple[int, int, int, int]] = {
     "costume_title": (232, 20, 468, 82),
     # 角色「服装」页：左下角 “选择服装” 标记（仅服装展示页有）
     "costume_marker": (338, 946, 450, 986),
+    # 角色界面：更换角色网格页标题（左上「更换角色」）
+    "role_grid_title": (200, 15, 520, 80),
+    # 角色详情页左侧菜单「信息」（信息/服装/装备/谈心 各页签通用）
+    "role_menu_info": (225, 110, 330, 160),
 }
 
 _OCR_FIX = str.maketrans({
@@ -53,6 +57,9 @@ class RawDetection:
     costume_level: Optional[int] = None
     # 服装页右栏当前是否选中「技能」页签（简介/台词/皮肤/SD 页签为 False）
     costume_skill_tab: bool = False
+    # 角色界面页面：更换角色网格页 / 角色详情页（信息、服装、装备、谈心等）
+    role_grid: bool = False
+    role_detail: bool = False
     # 战斗规划画面视角："2d"（俯视网格）或 "3d"（透视场景）
     battle_view: str = ""
     texts: dict[str, str] = field(default_factory=dict)
@@ -191,6 +198,8 @@ class Detector:
             det.texts["marker"] = f"{mtext}({mscore:.2f})"
             if mscore >= 0.45 and ("服装" in mtext or "服裝" in mtext or "选择" in mtext):
                 det.role_marker = True
+                # 服装展示页属于角色详情页框架（左侧角色头像竖列同样画筛选框）
+                det.role_detail = True
                 # 只有「技能」页签才显示沉浸标签（简介/台词/皮肤/SD 页签隐藏）
                 det.costume_skill_tab = is_costume_skill_tab(frame_bgr)
                 ttext, tscore = self._read(frame_bgr, "costume_title", sx, sy)
@@ -199,5 +208,16 @@ class Detector:
                     name, level = parse_costume_title(ttext)
                     det.costume_title = name
                     det.costume_level = level
+            else:
+                # 5) 角色界面：更换角色网格页标题 / 角色详情页左侧「信息」菜单
+                gtext, gscore = self._read(frame_bgr, "role_grid_title", sx, sy)
+                det.texts["role_grid"] = f"{gtext}({gscore:.2f})"
+                if gscore >= 0.5 and "更换" in gtext:
+                    det.role_grid = True
+                else:
+                    itext, iscore = self._read(frame_bgr, "role_menu_info", sx, sy)
+                    det.texts["role_menu"] = f"{itext}({iscore:.2f})"
+                    if iscore >= 0.55 and "信息" in itext:
+                        det.role_detail = True
 
         return det

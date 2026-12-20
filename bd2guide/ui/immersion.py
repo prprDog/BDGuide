@@ -66,8 +66,21 @@ class ImmersionOverlay(QWidget):
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         sx, sy = w / imm.REF_W, h / imm.REF_H
 
+        # 角色界面（更换角色网格 / 角色详情页）：筛选画框（+ 服装页技能页签的简略标签）
+        kind = payload.get("kind") or "planning"
+        if kind == "role_grid":
+            self._paint_role_frames(p, payload, sx, sy)
+            p.end()
+            return
+        if kind == "role_detail":
+            self._paint_role_frames(p, payload, sx, sy)
+            cp = payload.get("costume")
+            if cp:
+                self._paint_costume_hud(p, cp, sx, sy)
+            p.end()
+            return
         # 角色服装展示页：画简略服饰信息标签面板（不与规划画面蒙版同时出现）
-        if (payload.get("kind") or "planning") == "costume":
+        if kind == "costume":
             self._paint_costume_hud(p, payload, sx, sy)
             p.end()
             return
@@ -384,6 +397,143 @@ class ImmersionOverlay(QWidget):
             p.setPen(QColor(chip.get("fg") or theme.TEXT))
             txt = _elide(fm_chip, str(chip.get("text") or ""), rect.width() - 10.0)
             p.drawText(rect, int(Qt.AlignmentFlag.AlignCenter), txt)
+
+
+    # ------------------------------------------------------------------ 角色筛选画框
+
+    def _paint_role_frames(self, p: QPainter, payload: dict, sx: float, sy: float) -> None:
+        """角色界面筛选画框：命中多项筛选的角色画多层向外错开的彩色圆角描边。"""
+        frames = payload.get("frames") or []
+        if not frames:
+            return
+        clip = payload.get("clip")
+        clip_rect = None
+        if clip and len(clip) == 4:
+            clip_rect = QRectF(clip[0] * sx, clip[1] * sy,
+                               (clip[2] - clip[0]) * sx, (clip[3] - clip[1]) * sy)
+        scale = max(0.85, min(1.3, (sx + sy) / 2.0))
+        for item in frames:
+            colors = item.get("colors") or []
+            bbox = item.get("bbox")
+            if not colors or not bbox or len(bbox) != 4:
+                continue
+            x1, y1, x2, y2 = [float(v) for v in bbox]
+            for i, color in enumerate(colors):
+                off = 1.5 + i * 4.2  # 第 1 层贴近原框，后续层依次向外错开
+                rect = QRectF((x1 - off) * sx, (y1 - off) * sy,
+                              (x2 - x1 + 2.0 * off) * sx, (y2 - y1 + 2.0 * off) * sy)
+                if clip_rect is not None:
+                    rect = rect.intersected(clip_rect)
+                    if rect.width() < 4.0 or rect.height() < 4.0:
+                        continue
+                pen = QPen(QColor(color), max(2.0, 2.8 * scale))
+                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                p.setPen(pen)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawRoundedRect(rect, 7.0 * scale, 7.0 * scale)
+
+
+class ImmersionFilterBar(QWidget):
+    """沉浸模式角色界面标题栏上的筛选勾选条（可点击，只占标题栏、不遮挡游戏画面）。
+
+    5 个可切换选项（点击即勾选/取消）：物理(红) / 魔法(蓝) / 输出(橙) / 辅助(绿) / 生命c(紫)。
+    """
+
+    H = 28
+    PAD = 6
+    GAP = 5
+
+    def __init__(self, on_toggle: Callable[[str], None]) -> None:
+        super().__init__()
+        self._on_toggle = on_toggle
+        self._selected: set[str] = set()
+        self._rects: list[tuple[str, float, float, float, float]] = []
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setWindowTitle("BD2 筛选")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("勾选角色筛选条件：物理 / 魔法 / 输出 / 辅助 / 生命c")
+        self._refresh_size()
+
+    @staticmethod
+    def _chip_font() -> QFont:
+        f = QFont()
+        f.setPixelSize(12)
+        f.setBold(True)
+        return f
+
+    def _layout_chips(self) -> tuple[list[tuple[str, str, str, float, float, float]], float]:
+        from ..role_filter import ROLE_FILTER_DEFS
+        fm = QFontMetrics(self._chip_font())
+        x = float(self.PAD)
+        chips: list[tuple[str, str, str, float, float, float]] = []
+        for key, label, color in ROLE_FILTER_DEFS:
+            w = float(fm.horizontalAdvance(label) + 16)
+            chips.append((key, label, color, x, 5.0, w))
+            x += w + self.GAP
+        return chips, x - self.GAP + self.PAD
+
+    def _refresh_size(self) -> None:
+        _chips, total_w = self._layout_chips()
+        w, h = int(round(total_w)), self.H
+        if self.width() != w or self.height() != h:
+            self.setFixedSize(w, h)
+
+    def set_filters(self, selected) -> None:
+        sel = set(selected or ())
+        if sel != self._selected:
+            self._selected = sel
+            self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        p.setPen(QPen(QColor(242, 179, 80, 225), 1.4))
+        p.setBrush(QBrush(QColor(12, 18, 30, 235)))
+        p.drawRoundedRect(rect, 13, 13)
+        p.setFont(self._chip_font())
+        chips, _total_w = self._layout_chips()
+        self._rects = []
+        for key, label, color, x, y, w in chips:
+            chip = QRectF(x, y, w, 18.0)
+            self._rects.append((key, x, y, w, 18.0))
+            sel = key in self._selected
+            c = QColor(color)
+            if sel:
+                fill = QColor(c)
+                fill.setAlpha(95)
+                p.setBrush(QBrush(fill))
+                p.setPen(QPen(c, 1.5))
+            else:
+                p.setBrush(QBrush(QColor(22, 32, 46, 225)))
+                p.setPen(QPen(QColor(66, 84, 108, 255), 1.0))
+            p.drawRoundedRect(chip, 9.0, 9.0)
+            if sel:
+                p.setPen(c.lighter(135))
+            else:
+                p.setPen(QColor("#9fb0c8"))
+            p.drawText(chip, int(Qt.AlignmentFlag.AlignCenter), label)
+        p.end()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position()
+            for key, x, y, w, h in self._rects:
+                if x <= pos.x() <= x + w and y <= pos.y() <= y + h:
+                    cb = self._on_toggle
+                    if cb is not None:
+                        cb(key)
+                    event.accept()
+                    return
+        super().mousePressEvent(event)
 
 
 class ImmersionExitBar(QWidget):

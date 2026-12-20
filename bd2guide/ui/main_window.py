@@ -4,6 +4,8 @@ from __future__ import annotations
 import ctypes
 import datetime as _dt
 import json
+import queue
+import sys
 import threading
 import time
 from typing import Optional
@@ -24,13 +26,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import gamekee, icons as icon_files, immersion as imm_core, roledex, store
+from .. import gamekee, icons as icon_files, immersion as imm_core, role_filter, roledex, store
 from ..model import Guide, RoundInfo, Stage, action_label
 from ..recognition import window as W
 from ..recognition.detector import Detector
 from ..recognition.tracker import Tracker, TrackerState
 from . import art, render, theme
-from .immersion import ImmersionExitBar, ImmersionOverlay
+from .immersion import ImmersionExitBar, ImmersionFilterBar, ImmersionOverlay
 from .widgets import (
     ActionChip,
     BoardWidget,
@@ -194,6 +196,207 @@ class CornerTrackThread(QThread):
             print("CornerTrackThread stopped with error:", exc)
 
 
+class RoleScanThread(QThread):
+    """角色界面（更换角色网格 / 角色详情左侧竖列）角色名扫描 + 滚动实时跟踪线程。
+
+    主循环（检测线程）高频截图（约 13fps）：
+    - 用锚点（网格角色名行顶 / 竖列头像中心）估计当前相对上次扫描帧的滚动偏移
+      → ROLE_SCAN.update_offset：画框随列表滚动实时平移，不等重新 OCR；
+    - 画面稳定（锚点位置/画面 0.16~0.30s 未变）后把帧交给内部 OCR 工作线程
+      识别角色名（0.3~1.4s，期间检测线程继续更新滚动偏移）；
+    - OCR 完成后只有画面仍与扫描帧一致才提交结果（滚动/换页过的结果丢弃）。
+    """
+
+    def __init__(self, dex_provider, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._dex_provider = dex_provider
+        self._stop = threading.Event()
+        self._job_in: "queue.Queue" = queue.Queue(maxsize=1)
+        self._job_out: "queue.Queue" = queue.Queue()
+        self._job_id = 0
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _sleep(self, sec: float) -> None:
+        end = time.time() + sec
+        while not self._stop.is_set():
+            left = end - time.time()
+            if left <= 0:
+                break
+            time.sleep(min(0.01, left))
+
+    @staticmethod
+    def _rows_equal(a, b, tol: float = 1.5) -> bool:
+        try:
+            if len(a) != len(b):
+                return False
+            for x, y in zip(a, b):
+                if len(x) != len(y) or any(abs(float(u) - float(v)) > tol for u, v in zip(x, y)):
+                    return False
+            return True
+        except Exception:
+            return False
+
+    def _ocr_worker(self) -> None:
+        """内部 OCR 工作线程：识别角色名 → 结果放 _job_out（由检测线程校验后提交）。"""
+        try:
+            from ..recognition.ocr import RecOCR
+            ocr = RecOCR()
+            scan = role_filter.ROLE_SCAN
+            while not self._stop.is_set():
+                try:
+                    job = self._job_in.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if job is None:
+                    break
+                _jid, page, frame, sig = job
+
+                def _cancel() -> bool:
+                    return self._stop.is_set() or scan.active_page != page
+
+                try:
+                    dex = self._dex_provider()
+                    resolver = role_filter.make_role_resolver(dex)
+                    if page == "grid":
+                        # 额外 OCR 卡片上方服装名小字（仅对服装定位混合/不确定的角色）
+                        need_fn = None
+                        if dex is not None:
+                            need_fn = lambda n: role_filter.need_costume_ocr(dex.by_name(n))  # noqa: E731
+                        cards = role_filter.scan_role_grid_names(
+                            frame, ocr.read, resolver, cancel=_cancel,
+                            read_costume_fn=ocr.read, need_costume_fn=need_fn)
+                    else:
+                        cards = []
+                except Exception as exc:  # noqa: BLE001
+                    print(f"RoleScanThread worker error: {exc!r}", file=sys.stderr, flush=True)
+                    cards = []
+                self._job_out.put((page, sig, cards))
+        except Exception as exc:  # noqa: BLE001
+            print("RoleScanThread OCR worker stopped with error:", exc)
+
+    def run(self) -> None:  # noqa: D401
+        try:
+            W.set_dpi_aware()
+            scan = role_filter.ROLE_SCAN
+            worker = threading.Thread(target=self._ocr_worker, daemon=True)
+            worker.start()
+            last_scanned = None   # (page, sig) 最近一次提交 OCR 结果对应的画面签名
+            pending = None        # (page, sig, since) 画面稳定检测起点
+            ocr_busy = False
+            # 滚动增量跟踪：相邻帧锚点位移累加（小位移无整行歧义），扫描提交后归零
+            track_scan = None
+            track_ok = False
+            track_dy = 0.0
+            track_prev_anchors = None
+            track_prev_small = None
+            while not self._stop.is_set():
+                page = scan.active_page
+                if page != "grid":
+                    pending = None
+                    last_scanned = None
+                    track_scan = None
+                    track_ok = False
+                    track_dy = 0.0
+                    while True:
+                        try:
+                            self._job_out.get_nowait()
+                        except queue.Empty:
+                            break
+                    self._sleep(0.08)
+                    continue
+                info = W.find_game_window()
+                if info is None or info.minimized:
+                    self._sleep(0.1)
+                    continue
+                img = W.capture_client(info.hwnd)
+                if img is None:
+                    self._sleep(0.05)
+                    continue
+                frame = cv2.cvtColor(np.ascontiguousarray(np.asarray(img)), cv2.COLOR_RGB2BGR)
+                sig = role_filter.grid_frame_sig(frame)
+                # A) 回收 OCR 结果：只接受与当前画面一致的（滚动/换页过的结果丢弃）
+                if ocr_busy:
+                    try:
+                        rpage, rsig, cards = self._job_out.get_nowait()
+                        ocr_busy = False
+                        # 锚点行位置一致 + 缩略图未大变（容忍卡片待机动画的几像素差异；滚动会移行）
+                        ok = (not self._stop.is_set() and rpage == page and scan.active_page == page
+                              and self._rows_equal(rsig[0], sig[0], tol=2.0)
+                              and role_filter.sig_close(rsig, sig, tol=9.0))
+                        if ok:
+                            scan.set_cards(page, cards)
+                            last_scanned = (page, rsig)
+                            pending = None
+                    except queue.Empty:
+                        pass
+                # B) 实时滚动偏移：旧卡片框随列表滚动逐帧平移（不用等重新 OCR）
+                #    用相邻帧锚点位移增量累加（帧间位移小，无整行 pitch 歧义）；
+                #    帧间无法匹配且画面变化大 → 旧框隐藏（lost），等稳定后新扫描提交再显示。
+                if last_scanned is not None and last_scanned[0] == page:
+                    if track_scan is not last_scanned:
+                        track_scan = last_scanned
+                        track_ok = True
+                        track_dy = 0.0
+                        track_prev_anchors = last_scanned[1][0]
+                        track_prev_small = last_scanned[1][1]
+                    if track_ok:
+                        ddy = role_filter.estimate_scroll_dy(track_prev_anchors, sig[0])
+                        if ddy is not None and abs(ddy) > 1500.0:
+                            ddy = None
+                        if ddy is None:
+                            try:
+                                diff = float(np.abs(sig[1] - track_prev_small).mean())
+                            except Exception:
+                                diff = 0.0
+                            if diff > 6.0:
+                                scan.update_offset(page, None)
+                                track_ok = False
+                        else:
+                            if abs(ddy) > 0.05:
+                                track_dy += ddy
+                            scan.update_offset(page, track_dy)
+                        track_prev_anchors = sig[0]
+                        track_prev_small = sig[1]
+                # C) 当前画面是否已是最新扫描结果 → 跳过
+                if last_scanned is not None and last_scanned[0] == page \
+                        and self._rows_equal(last_scanned[1][0], sig[0], tol=2.0) \
+                        and role_filter.sig_close(last_scanned[1], sig, tol=12.0):
+                    pending = None
+                    self._sleep(0.08)
+                    continue
+                # D) 画面稳定检测（锚点位置 0.16~0.30s 未变）→ 提交 OCR 任务
+                now = time.time()
+                if pending is not None and pending[0] == page \
+                        and self._rows_equal(pending[1][0], sig[0], tol=1.3):
+                    stable = (role_filter.sig_close(pending[1], sig, tol=3.5) and now - pending[2] >= 0.16) \
+                             or (now - pending[2] >= 0.30)
+                    if not stable:
+                        self._sleep(0.03)
+                        continue
+                else:
+                    pending = (page, sig, now)
+                    self._sleep(0.03)
+                    continue
+                if not ocr_busy:
+                    try:
+                        self._job_in.put_nowait((self._job_id, page, frame, sig))
+                        self._job_id += 1
+                        ocr_busy = True
+                    except queue.Full:
+                        pass
+                # OCR 期间继续低频刷新滚动偏移（用户此刻滚动列表时框仍实时跟随）
+                self._sleep(0.03)
+            try:
+                self._job_in.put_nowait(None)
+            except Exception:
+                pass
+            worker.join(timeout=0.5)
+        except Exception as exc:  # noqa: BLE001
+            print("RoleScanThread stopped with error:", exc)
+
+
 # --------------------------------------------------------------------------- #
 # 主窗口
 # --------------------------------------------------------------------------- #
@@ -224,6 +427,8 @@ class GuideWindow(QWidget):
         self._refresh_thread: Optional[RefreshThread] = None
         self._tracker_thread: Optional[TrackerThread] = None
         self._corner_thread: Optional[CornerTrackThread] = None
+        self._role_scan_thread: Optional[RoleScanThread] = None
+        self._role_filters: set[str] = set()  # 沉浸模式角色界面筛选勾选（物理/魔法/输出/辅助/生命c）
         self._first_dock = True
         # ---- 角色 / 服装攻略 ----
         self.dex: Optional[roledex.RoleDex] = None
@@ -242,6 +447,7 @@ class GuideWindow(QWidget):
         self.immersion = False
         self.overlay: Optional[ImmersionOverlay] = None
         self.exit_bar: Optional[ImmersionExitBar] = None
+        self.filter_bar: Optional[ImmersionFilterBar] = None
         self._imm_payload: Optional[dict] = None
         self._imm_payload_key = None
         self._imm_lattice_sig = None
@@ -273,6 +479,10 @@ class GuideWindow(QWidget):
         # 后台：沉浸模式快速角标跟踪线程（拖动镜头时让格子蒙版实时跟随）
         self._corner_thread = CornerTrackThread(self)
         self._corner_thread.start()
+
+        # 后台：角色界面（更换角色网格 / 详情竖列）角色名扫描线程（筛选画框用）
+        self._role_scan_thread = RoleScanThread(lambda: self.dex, self)
+        self._role_scan_thread.start()
 
         # 后台：启动时检查攻略更新（同时增量检查角色图鉴）
         self._start_refresh(full=False)
@@ -1686,12 +1896,16 @@ class GuideWindow(QWidget):
 
     def _load_ui_state(self) -> None:
         self._free_pos: Optional[tuple[int, int]] = None
+        self._role_filters = set()
         try:
             data = json.loads(UI_STATE_FILE.read_text(encoding="utf-8"))
             self.pinned = bool(data.get("pinned", True))
             self.docked = bool(data.get("docked", True))
             self.icon_mode = bool(data.get("icon_mode", True))
             self._legend_open = bool(data.get("legend_open", True))
+            rf = data.get("role_filters")
+            if isinstance(rf, list):
+                self._role_filters = {str(k) for k in rf if str(k) in role_filter.FILTER_KEYS}
             if data.get("x") is not None and data.get("y") is not None:
                 self._free_pos = (int(data["x"]), int(data["y"]))
         except Exception:
@@ -1705,6 +1919,7 @@ class GuideWindow(QWidget):
                 "docked": bool(self.docked),
                 "icon_mode": bool(self.icon_mode),
                 "legend_open": bool(self._legend_open),
+                "role_filters": sorted(self._role_filters),
                 "x": int(self.x()) if not self.docked else None,
                 "y": int(self.y()) if not self.docked else None,
             }
@@ -1748,6 +1963,10 @@ class GuideWindow(QWidget):
             self.overlay = ImmersionOverlay()
         if self.exit_bar is None:
             self.exit_bar = ImmersionExitBar(self._exit_immersion)
+        if self.filter_bar is None:
+            self.filter_bar = ImmersionFilterBar(self._on_role_filter_toggled)
+        self.filter_bar.set_filters(self._role_filters)
+        self.filter_bar.hide()
         self._imm_payload = None
         self._imm_payload_key = None
         self.overlay.set_payload(None)
@@ -1761,25 +1980,32 @@ class GuideWindow(QWidget):
             return
         self.immersion = False
         imm_core.GRID_TRACK.fast_active = False
+        role_filter.ROLE_SCAN.clear()
         self.imm_btn.setChecked(False)
         if self.overlay is not None:
             self.overlay.hide()
         if self.exit_bar is not None:
             self.exit_bar.hide()
+        if self.filter_bar is not None:
+            self.filter_bar.hide()
         self.show()
         self._tick_dock(force=True)
 
     def _tick_immersion(self, info) -> None:
-        """每帧维护：蒙版层覆盖游戏客户区、退出按钮位置、蒙版内容刷新。"""
+        """每帧维护：蒙版层覆盖游戏客户区、退出/筛选条位置、蒙版内容刷新。"""
         if not self.immersion:
             return
         if self.overlay is None or self.exit_bar is None:
             return
         gt = imm_core.GRID_TRACK
+        scan = role_filter.ROLE_SCAN
         if info is None or info.minimized:
             gt.fast_active = False
+            scan.set_active_page("")
             if self.overlay.isVisible():
                 self.overlay.hide()
+            if self.filter_bar is not None and self.filter_bar.isVisible():
+                self.filter_bar.hide()
             # 找不到游戏 / 游戏最小化：退出按钮固定到屏幕右上角，保证随时可退出
             scr = QGuiApplication.primaryScreen()
             if scr is not None:
@@ -1795,17 +2021,20 @@ class GuideWindow(QWidget):
         if (self.overlay.x(), self.overlay.y(),
                 self.overlay.width(), self.overlay.height()) != geo:
             self.overlay.setGeometry(*geo)
-        # 先刷新蒙版内容：当轮没检测到规划画面（如已点 BATTLE 进入战斗 / 切走页面）时
-        # 立即清空并隐藏蒙版层，不再等状态平滑的 2.5s 宽限期
+        # 先刷新蒙版内容：当轮没检测到对应页面（规划画面/角色界面）时立即清空并隐藏蒙版层
         self._refresh_imm_payload()
         if self._imm_payload is None:
             gt.fast_active = False
+            scan.set_active_page("")
             if self.overlay.isVisible():
                 self.overlay.hide()
         else:
             # 仅规划画面格子蒙版需要快速角标跟踪线程（拖动镜头时实时跟随格子）；
-            # 服装页标签是静态信息面板，不启动截图跟踪
-            is_grid = self._imm_payload.get("kind") != "costume"
+            # 角色界面筛选画框/服装标签是静态信息层，由角色名扫描线程单独处理
+            kind = self._imm_payload.get("kind") or "planning"
+            is_grid = kind == "planning"
+            scan_page = "grid" if kind == "role_grid" else ""
+            scan.set_active_page(scan_page)
             gt.current_view = self._imm_payload.get("view") or "3d"
             gt.fast_active = is_grid
             if not self.overlay.isVisible():
@@ -1814,6 +2043,10 @@ class GuideWindow(QWidget):
             # 其它程序窗口盖住游戏时会自然盖住蒙版，不会画到别的窗口上面
             self._place_overlay_above_game(info)
         # 退出按钮：优先贴在游戏窗口标题栏右侧（不挡游戏内容），放不下时贴客户区右上角
+        scan_page_active = bool(
+            self._imm_payload is not None
+            and (self._imm_payload.get("kind") or "") == "role_grid"
+        )
         screen = QGuiApplication.screenAt(
             QPoint(info.client_left + info.client_width // 2, info.client_top + 8)
         ) or QGuiApplication.primaryScreen()
@@ -1827,6 +2060,19 @@ class GuideWindow(QWidget):
             ey = max(avail.top() + 2, ey)
             if (self.exit_bar.x(), self.exit_bar.y()) != (ex, ey):
                 self.exit_bar.move(ex, ey)
+            # 角色界面筛选勾选条：与退出按钮同一标题栏行、位于其左侧（只占标题栏，不挡游戏画面）
+            if self.filter_bar is not None:
+                if scan_page_active:
+                    fw = self.filter_bar.width()
+                    fx = ex - fw - 8
+                    fx = max(avail.left() + 2, min(fx, avail.right() - fw - 2))
+                    fy = ey
+                    if (self.filter_bar.x(), self.filter_bar.y()) != (fx, fy):
+                        self.filter_bar.move(fx, fy)
+                    if not self.filter_bar.isVisible():
+                        self.filter_bar.show()
+                elif self.filter_bar.isVisible():
+                    self.filter_bar.hide()
         if not self.exit_bar.isVisible():
             self.exit_bar.show()
 
@@ -1881,9 +2127,13 @@ class GuideWindow(QWidget):
         st = self.state
         guide = self.guide
         dex = self.dex
+        # 仅更换角色网格页做筛选画框（角色详情页左侧竖列不画框）
+        rpage = "grid" if st.role_page == "grid" else ""
+        _sp, _cards, rver = role_filter.ROLE_SCAN.snapshot(rpage)
         key = (
             st.phase, st.stage, st.turn, st.battle_view, st.turn_live,
             st.costume_title, st.costume_level, st.role_live, st.costume_skill_tab,
+            rpage, rver, tuple(sorted(self._role_filters)),
             (dex.synced_at, len(dex.roles)) if dex is not None else ("", 0),
             guide.version if guide is not None else "",
             self._imm_icon_serial,
@@ -1901,18 +2151,53 @@ class GuideWindow(QWidget):
             self._imm_payload_key = key
             self._imm_payload = self._build_imm_payload()
             self._imm_lattice_sig = sig
-            if self._imm_payload is not None and self._imm_payload.get("kind") != "costume":
+            if self._imm_payload is not None \
+                    and (self._imm_payload.get("kind") or "planning") == "planning":
                 self._imm_payload["lattice"] = lat
             if self.overlay is not None:
                 self.overlay.set_payload(self._imm_payload)
             return
         # 同一回合内格子跟踪持续更新（拖动画面/慢通道精修）→ 轻量刷新蒙版里的格点表
-        if self._imm_payload is not None and self._imm_payload.get("kind") != "costume" \
+        if self._imm_payload is not None \
+                and (self._imm_payload.get("kind") or "planning") == "planning" \
                 and sig != self._imm_lattice_sig:
             self._imm_lattice_sig = sig
             self._imm_payload["lattice"] = lat
             if self.overlay is not None:
                 self.overlay.set_payload(self._imm_payload)
+
+    def _build_role_page_payload(self, page: str = "grid") -> dict:
+        """更换角色网格页：按勾选的筛选条件生成画框列表（服装属性优先于角色属性）。"""
+        _pg, cards, _ver = role_filter.ROLE_SCAN.snapshot("grid")
+        selected = set(self._role_filters)
+        frames: list[dict] = []
+        dex = self.dex
+        if dex is not None and selected and cards:
+            for card in cards:
+                role = dex.by_name(str(card.get("role") or ""))
+                if role is None:
+                    continue
+                # 服装名 → 该角色的服装（有服装定位则优先按服装属性筛）
+                costume = role_filter.match_role_costume(role, str(card.get("costume") or ""))
+                colors = role_filter.role_filter_colors(role, selected, costume=costume)
+                if colors:
+                    frames.append({"bbox": card.get("bbox"), "colors": colors})
+        return {"kind": "role_grid", "frames": frames,
+                "clip": role_filter.ROLE_GRID["viewport"]}
+
+    def _on_role_filter_toggled(self, key: str) -> None:
+        """沉浸模式角色界面筛选勾选条点击：切换条件、记住、立即重绘画框。"""
+        key = str(key or "")
+        if key not in role_filter.FILTER_KEYS:
+            return
+        if key in self._role_filters:
+            self._role_filters.discard(key)
+        else:
+            self._role_filters.add(key)
+        if self.filter_bar is not None:
+            self.filter_bar.set_filters(self._role_filters)
+        self._save_ui_state()
+        self._imm_payload_key = None  # 下一 tick 重建 payload（画框立即更新）
 
     def _build_costume_imm_payload(self) -> Optional[dict]:
         """沉浸模式角色服装页：生成右栏空白区的简略服饰信息标签 payload。"""
@@ -1935,10 +2220,13 @@ class GuideWindow(QWidget):
         return payload
 
     def _build_imm_payload(self) -> Optional[dict]:
-        """由当前追踪状态 + 攻略数据生成蒙版内容（只在回合/关卡/视角/图标/服装变化时重建）。"""
+        """由当前追踪状态 + 攻略数据生成蒙版内容（只在页面/回合/角色/筛选/图标变化时重建）。"""
         st = self.state
-        # 角色服装展示页：仅「技能」页签显示右侧空白区简略服饰信息标签；
-        # 简介/台词/皮肤/SD 等其它页签（costume_skill_tab=False）以及未匹配/无数据时不显示蒙版
+        # 仅更换角色网格页做筛选画框（角色详情页左侧竖列不画框）
+        if st.role_page == "grid":
+            return self._build_role_page_payload("grid")
+        # 服装展示页：仅「技能」页签显示右栏简略服饰标签
+        # （简介/台词/皮肤/SD 及角色详情信息/装备等页面返回 None → 蒙版隐藏）
         if st.phase == "role_screen" and st.role_live and st.costume_skill_tab:
             return self._build_costume_imm_payload()
         guide = self.guide
@@ -2095,12 +2383,20 @@ class GuideWindow(QWidget):
                 self.exit_bar.close()
             except Exception:
                 pass
+        if self.filter_bar is not None:
+            try:
+                self.filter_bar.close()
+            except Exception:
+                pass
         if self._tracker_thread is not None:
             self._tracker_thread.stop()
             self._tracker_thread.wait(2000)
         if self._corner_thread is not None:
             self._corner_thread.stop()
             self._corner_thread.wait(1500)
+        if self._role_scan_thread is not None:
+            self._role_scan_thread.stop()
+            self._role_scan_thread.wait(2000)
         if self._refresh_thread is not None and self._refresh_thread.isRunning():
             self._refresh_thread.wait(800)
         if self._icon_thread is not None and self._icon_thread.isRunning():

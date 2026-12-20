@@ -51,6 +51,8 @@ class RawDetection:
     stage: Optional[int] = None
     title_seen: bool = False
     period_days: Optional[int] = None
+    # 选关弹窗关卡号 OCR 置信度（≥0.80 时 Tracker 直接单帧确认，避免快速点战斗漏关）
+    stage_score: float = 0.0
     # 角色服装展示页
     role_marker: bool = False
     costume_title: str = ""
@@ -172,7 +174,18 @@ class Detector:
                 GRID_TRACK.track(frame_bgr, view)
                 return det
 
-        # 2) 关卡列表 / 选关弹窗：左上标题
+        # 2) 选关弹窗标题（提前读：弹窗可能一闪而过；命中即返回，不再多读标题/天数）
+        popup, pscore = self._read(frame_bgr, "popup_title", sx, sy)
+        det.texts["popup"] = f"{popup}({pscore:.2f})"
+        if pscore >= 0.35 and "关" in popup:
+            stage = parse_stage(popup)
+            if stage is not None:
+                det.stage = stage
+                det.stage_score = round(float(pscore), 2)
+                det.title_seen = True
+                return det
+
+        # 3) 关卡列表 / 左上标题 + 标题下方活动剩余天数
         text, score = self._read(frame_bgr, "header_title", sx, sy)
         det.texts["header"] = f"{text}({score:.2f})"
         title_seen = _looks_like_tactics_title(text) and (score >= 0.4 or "教材" in text)
@@ -182,15 +195,6 @@ class Detector:
             det.texts["period"] = f"{ptext}({pscore:.2f})"
             if pscore >= 0.35:
                 det.period_days = parse_period_days(ptext)
-
-        # 3) 选关弹窗标题（弹窗打开时背景变暗，标题 OCR 可能读不出，所以单独尝试）
-        popup, pscore = self._read(frame_bgr, "popup_title", sx, sy)
-        det.texts["popup"] = f"{popup}({pscore:.2f})"
-        if pscore >= 0.35 and "关" in popup:
-            stage = parse_stage(popup)
-            if stage is not None:
-                det.stage = stage
-                det.title_seen = True
 
         # 4) 角色「服装」展示页：左下角“选择服装”标记 + 左上角“服装名 (+N)”
         if det.turn is None and not det.title_seen and det.stage is None:

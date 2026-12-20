@@ -721,6 +721,87 @@ class TestImmersion(unittest.TestCase):
         _p, cards, _v = st.snapshot("grid")
         self.assertEqual(cards[0]["bbox"][1], 500.0)
 
+    def test_role_grid_incremental_reuse(self):
+        """滚动后只 OCR 新滚入/变化的卡片；静止重叠行按偏移+缩略签名复用旧结果。"""
+        import numpy as np
+        from types import SimpleNamespace
+        from bd2guide import role_filter as rf
+        H, W = 1037, 1837
+        sx, sy = W / rf.REF_W, H / rf.REF_H
+        gx0, gp = rf.ROLE_GRID["x0"], rf.ROLE_GRID["col_pitch"]
+
+        def make_frame(row_tops):
+            fr = np.full((H, W, 3), 20, dtype=np.uint8)
+            for rt in row_tops:
+                for i in range(9):
+                    cx = gx0 + i * gp
+                    y1, y2 = int((rt + 1) * sy), int((rt + 17) * sy)
+                    x1, x2 = int((cx + 12) * sx), int((cx + 88) * sx)
+                    if 0 <= y1 < y2 <= H and 0 <= x1 < x2 <= W:
+                        fr[y1:y2, x1:x2] = (235, 235, 235)
+            return fr
+
+        row_pitch = rf.ROLE_GRID["row_pitch"]
+        rows_a = [250.0, 250.0 + row_pitch, 250.0 + 2 * row_pitch, 250.0 + 3 * row_pitch]
+        frame_a = make_frame(rows_a)
+        counter = [0]
+
+        def read_a(_img):
+            val = counter[0]
+            counter[0] += 1
+            return f"R{val}", 0.95
+
+        def resolver(txt):
+            return txt if str(txt).startswith("R") else None
+
+        cards_a = rf.scan_role_grid_names(frame_a, read_a, resolver)
+        self.assertEqual(len(cards_a), 36)
+        self.assertEqual(counter[0], 36)
+        self.assertEqual(cards_a[0]["role"], "R0")
+        self.assertEqual(cards_a[9]["role"], "R9")
+        self.assertIn("row_top", cards_a[0])
+        # 画面内容上移 200 ref px：旧的 3 行仍可见（复用），底部滚入 1 个新行（需 OCR 9 张）
+        rows_b = [264.4, 264.4 + row_pitch, 264.4 + 2 * row_pitch, 264.4 + 3 * row_pitch]
+        frame_b = make_frame(rows_b)
+        counter2 = [0]
+
+        def read_b(_img):
+            val = 36 + counter2[0]
+            counter2[0] += 1
+            return f"R{val}", 0.95
+
+        cards_b = rf.scan_role_grid_names(frame_b, read_b, resolver,
+                                          prev_cards=cards_a, cache_offset=-200.0)
+        self.assertEqual(len(cards_b), 36)
+        self.assertEqual(counter2[0], 9)  # 仅底部新行 OCR
+        # 重叠行复用旧行的角色名（偏移对齐）
+        self.assertEqual(cards_b[0]["role"], cards_a[9]["role"])
+        self.assertEqual(cards_b[9]["role"], cards_a[18]["role"])
+        self.assertEqual(cards_b[18]["role"], cards_a[27]["role"])
+        # 新滚入的底行是新 OCR 结果
+        self.assertEqual(cards_b[27]["role"], "R36")
+        self.assertEqual(cards_b[35]["role"], "R44")
+        # 屏幕内容变化（名字行缩略签名不同）时不得复用旧结果 → 退化为重新 OCR
+        frame_c = make_frame(rows_b)
+        for i in range(9):
+            cx = gx0 + i * gp
+            y1, y2 = int((rows_b[0] + 1) * sy), int((rows_b[0] + 17) * sy)
+            x1, x2 = int((cx + 12) * sx), int((cx + 88) * sx)
+            frame_c[y1:y2, x1:x2] = (90, 90, 90)  # 第一行白字变暗
+        counter3 = [0]
+
+        def read_c(_img):
+            counter3[0] += 1
+            return "R99", 0.95
+
+        cards_c = rf.scan_role_grid_names(frame_c, read_c, resolver,
+                                          prev_cards=cards_a, cache_offset=-200.0)
+        # 第一行 9 张（内容变化）+ 底部未缓存新行 9 张重新 OCR；中间 2 行仍复用
+        self.assertEqual(counter3[0], 18)
+        self.assertEqual(cards_c[0]["role"], "R99")
+        self.assertEqual(cards_c[9]["role"], cards_a[18]["role"])
+        self.assertEqual(cards_c[18]["role"], cards_a[27]["role"])
+
     def test_role_costume_priority(self):
         """筛选服装属性优先：服装定位非空覆盖角色定位；服装名 OCR 文本→该角色服装匹配。"""
         import numpy as np
@@ -949,6 +1030,54 @@ class TestTracker(unittest.TestCase):
         # 无窗口
         st = tr.reset_for_no_window(now=t + 202.0)
         self.assertEqual(st.phase, "no_window")
+
+    def test_stage_fast_single_frame_and_stale_guard(self):
+        """关卡识别提速：高置信单帧直接生效；低置信仍需两帧；未确认就进规划不沿用旧关卡。"""
+        tr = Tracker()
+        t = 2000.0
+        # 首次检测到关卡：直接接受（历史行为），并视为本轮已确认
+        st = tr.update(RawDetection(title_seen=True, stage=5, stage_score=0.5), now=t)
+        self.assertEqual(st.phase, "stage_popup")
+        self.assertEqual(st.stage, 5)
+        self.assertTrue(st.stage_changed)
+        # 进入规划：本轮已确认 → 保留关卡
+        st = tr.update(RawDetection(turn=1), now=t + 0.1)
+        self.assertEqual(st.phase, "planning")
+        self.assertEqual(st.stage, 5)
+        # 再次进入关卡列表：新一轮选关，尚未确认
+        st = tr.update(RawDetection(title_seen=True), now=t + 0.2)
+        self.assertEqual(st.phase, "stage_list")
+        # 低置信单帧：仅记为候选，不更新旧关 5
+        st = tr.update(RawDetection(title_seen=True, stage=8, stage_score=0.5), now=t + 0.3)
+        self.assertEqual(st.phase, "stage_popup")
+        self.assertEqual(st.stage, 5)
+        # 低置信连续两帧一致 → 更新
+        st = tr.update(RawDetection(title_seen=True, stage=8, stage_score=0.5), now=t + 0.4)
+        self.assertEqual(st.stage, 8)
+        self.assertTrue(st.stage_changed)
+        st = tr.update(RawDetection(turn=1), now=t + 0.5)
+        self.assertEqual(st.stage, 8)
+        # 再进关卡列表；高置信单帧弹窗：立即切换到新关卡（不要求两帧）
+        st = tr.update(RawDetection(title_seen=True), now=t + 0.6)
+        st = tr.update(RawDetection(title_seen=True, stage=3, stage_score=0.92), now=t + 0.7)
+        self.assertEqual(st.phase, "stage_popup")
+        self.assertEqual(st.stage, 3)
+        self.assertTrue(st.stage_changed)
+        st = tr.update(RawDetection(turn=2), now=t + 0.8)
+        self.assertEqual(st.stage, 3)
+        # 再进关卡列表，弹窗只被低置信采到 1 帧（未确认）就进入战斗：
+        # 不沿用旧关 3 → 清空为未知，避免展示旧关攻略/蒙版
+        st = tr.update(RawDetection(title_seen=True), now=t + 0.9)
+        st = tr.update(RawDetection(title_seen=True, stage=4, stage_score=0.4), now=t + 1.0)
+        self.assertEqual(st.stage, 3)  # 低置信单帧尚未确认
+        st = tr.update(RawDetection(turn=2), now=t + 1.1)
+        self.assertEqual(st.phase, "planning")
+        self.assertEqual(st.turn, 2)
+        self.assertIsNone(st.stage)
+        self.assertTrue(st.stage_changed)
+        # 继续停留在规划画面：保持未知，不复活旧关卡
+        st = tr.update(RawDetection(turn=2), now=t + 1.2)
+        self.assertIsNone(st.stage)
 
     def test_role_screen_flow(self):
         tr = Tracker()

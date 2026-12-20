@@ -352,15 +352,47 @@ def _prep_grid_costume_roi(roi_bgr):
     return cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
 
 
+ROLE_CACHE_POS_TOL = 3.0     # 缓存卡片对齐容差（参考 px）
+ROLE_CACHE_SIG_MAX = 16.0    # 名字行缩略灰度平均绝对差上限（防内容变化复用旧结果）
+
+
+def _slot_sig(roi_bgr):
+    """卡片名字行 ROI 的 12x5 灰度缩略签名（用于判断缓存卡片内容是否未变）。"""
+    try:
+        import cv2
+        if roi_bgr is None or getattr(roi_bgr, "size", 0) == 0:
+            return None
+        if roi_bgr.shape[0] < 4 or roi_bgr.shape[1] < 8:
+            return None
+        g = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
+        return cv2.resize(g, (12, 5), interpolation=cv2.INTER_AREA).astype(np.float32)
+    except Exception:
+        return None
+
+
+def _slot_sig_similar(a, b) -> bool:
+    try:
+        if a is None or b is None or getattr(a, "shape", None) != getattr(b, "shape", None):
+            return False
+        return float(np.abs(np.asarray(a, np.float32) - np.asarray(b, np.float32)).mean()) \
+            <= ROLE_CACHE_SIG_MAX
+    except Exception:
+        return False
+
+
 def scan_role_grid_names(frame_bgr, read_fn, resolve_fn, cancel=None,
-                         read_costume_fn=None, need_costume_fn=None) -> list[dict]:
+                         read_costume_fn=None, need_costume_fn=None,
+                         prev_cards=None, cache_offset: float = 0.0) -> list[dict]:
     """OCR 网格页当前可见各卡片角色名（+ 可选服装名），返回 [{"bbox", "role", "costume"}]。
 
     read_fn(img_bgr) -> (text, score)；resolve_fn(text) -> 标准角色名 | None；
     cancel() -> True 时尽快中止（返回已识别部分/空）；
     read_costume_fn(img_bgr) -> (text, score)：提供时额外 OCR 卡片角色名上方的服装名
     （供服装属性优先筛选：如服装定位 辅助 覆盖角色定位 输出）；
-    need_costume_fn(role_name) -> bool：仅对混合角色（服装定位可能不同）读服装名，省 OCR。
+    need_costume_fn(role_name) -> bool：仅对混合角色（服装定位可能不同）读服装名，省 OCR；
+    prev_cards / cache_offset：上一轮扫描结果及其到当前画面的垂直滚动偏移（参考 px）。
+      当旧卡片的 row_top + cache_offset 与当前行对齐、且名字行缩略签名相近时，直接复用
+      旧卡片的角色名/服装名（不重新 OCR），只识别新滚入/内容变化的卡片。
     """
     if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
         return []
@@ -375,6 +407,14 @@ def scan_role_grid_names(frame_bgr, read_fn, resolve_fn, cancel=None,
     sx, sy = W / REF_W, H / REF_H
     vx1, vy1, vx2, vy2 = ROLE_GRID["viewport"]
     cdy1, cdy2 = ROLE_GRID["costume_dy"]
+    cache_by_x: dict[int, list[tuple[float, dict]]] = {}
+    for pc in prev_cards or []:
+        try:
+            rt_old = float(pc["row_top"])
+            px0 = int(round(float(pc["bbox"][0])))
+            cache_by_x.setdefault(px0, []).append((rt_old, pc))
+        except Exception:
+            continue
     out: list[dict] = []
     for (rt_ref, rb_ref) in rows:
         y1 = max(0, int(np.floor(rt_ref * sy)) - 1)
@@ -391,7 +431,37 @@ def scan_role_grid_names(frame_bgr, read_fn, resolve_fn, cancel=None,
             a, b = _grid_col_px(i, sx, W)
             if b - a < 12:
                 continue
+            col_l = ROLE_GRID["x0"] + i * ROLE_GRID["col_pitch"]
+            bx1 = max(vx1, col_l)
+            bx2 = min(vx2, col_l + ROLE_GRID["col_w"])
+            bbox = (bx1, max(vy1, rt_ref + ROLE_GRID["card_top_dy"]),
+                    bx2, min(vy2, rt_ref + ROLE_GRID["card_bottom_dy"]))
+            if bbox[3] - bbox[1] < 12.0 or bbox[2] - bbox[0] < 12.0:
+                continue
             roi = frame_bgr[y1:y2, a:b]
+            sig = _slot_sig(roi)
+            cached = None
+            if cache_by_x:
+                row_h_ref = max(4.0, float(rb_ref - rt_ref))
+                for old_top, pc in cache_by_x.get(int(round(bx1)), ()):
+                    pred_top = float(old_top) + float(cache_offset)
+                    if abs(pred_top - rt_ref) > ROLE_CACHE_POS_TOL:
+                        continue
+                    # 用旧行对齐后的预测位置（而非当前检测行顶）裁当前帧名字行再比签名，
+                    # 避免行检测/滚动估计的亚像素差导致同一内容签名偏差过大
+                    py1 = max(0, int(np.floor(pred_top * sy)) - 1)
+                    py2 = min(H, int(np.ceil((pred_top + row_h_ref) * sy)) + 1)
+                    sig_p = _slot_sig(frame_bgr[py1:py2, a:b]) if py2 - py1 >= 4 else sig
+                    if _slot_sig_similar(pc.get("slot_sig"), sig_p):
+                        cached = pc
+                        break
+            if cached is not None and str(cached.get("role") or ""):
+                out.append({"bbox": tuple(round(float(v), 1) for v in bbox),
+                            "role": str(cached.get("role") or ""),
+                            "costume": str(cached.get("costume") or ""),
+                            "row_top": round(float(rt_ref), 1),
+                            "slot_sig": sig})
+                continue
             up = cv2.resize(roi, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
             txt, _sc = read_fn(up)
             name = resolve_fn(txt)
@@ -413,15 +483,9 @@ def scan_role_grid_names(frame_bgr, read_fn, resolve_fn, cancel=None,
                 croi = frame_bgr[cy1:cy2, a:b]
                 ct, _csc = read_costume_fn(_prep_grid_costume_roi(croi))
                 costume_txt = str(ct or "").strip()
-            col_l = ROLE_GRID["x0"] + i * ROLE_GRID["col_pitch"]
-            bbox = (col_l, rt_ref + ROLE_GRID["card_top_dy"],
-                    col_l + ROLE_GRID["col_w"], rt_ref + ROLE_GRID["card_bottom_dy"])
-            bbox = (max(vx1, bbox[0]), max(vy1, bbox[1]),
-                    min(vx2, bbox[2]), min(vy2, bbox[3]))
-            if bbox[3] - bbox[1] < 12.0 or bbox[2] - bbox[0] < 12.0:
-                continue
             out.append({"bbox": tuple(round(float(v), 1) for v in bbox),
-                        "role": name, "costume": costume_txt})
+                        "role": name, "costume": costume_txt,
+                        "row_top": round(float(rt_ref), 1), "slot_sig": sig})
     return out
 
 

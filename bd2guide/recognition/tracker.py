@@ -18,6 +18,7 @@ GRACE = 2.5  # 页面切换过渡的宽限时间（秒）
 BATTLE_HOLD = 120.0  # 进入战斗后保持“in tactics”上下文的最长时间（秒）
 ROLE_LIVE_GRACE = 1.2  # 服装页标记的短宽限：容忍 OCR 偶发丢帧（避免蒙版闪烁），离开页面约 1.2s 内隐藏
 ROLE_PAGE_GRACE = 0.8  # 角色界面（更换角色网格/角色详情）识别的短宽限；切到明确其它页面立即失效
+STAGE_CONFIRM_SCORE = 0.80  # 弹窗关卡号 OCR 置信度 >= 该值：单帧直接确认（点击过快时也能抓到）
 
 
 @dataclass
@@ -63,6 +64,7 @@ class Tracker:
         self.turn_cand_count = 0
         self.stage_cand: Optional[int] = None
         self.stage_cand_count = 0
+        self.stage_session_confirmed = False  # 本轮选关是否已确认过关卡号（防漏弹窗时沿用旧关卡）
         self._prev_in_tactics = False
         # 角色服装展示页
         self.costume_title = ""
@@ -87,6 +89,7 @@ class Tracker:
         self.turn_cand_count = 0
         self.stage_cand = None
         self.stage_cand_count = 0
+        self.stage_session_confirmed = False
         self.costume_title = ""
         self.costume_level = None
         self.costume_skill_tab = False
@@ -134,6 +137,7 @@ class Tracker:
         now = now if now is not None else time.time()
         stage_changed = False
         turn_changed = False
+        prev_phase = self.phase
 
         # ---- 回合号平滑 ----
         if det.turn is not None:
@@ -160,18 +164,21 @@ class Tracker:
             self.turn_cand_count = 0
 
         # ---- 关卡号平滑（来自选关弹窗）----
+        # 高置信单帧直接确认（弹窗可能一闪而过、点击战斗过快）；低置信仍要连续两帧一致。
         if det.stage is not None:
             if det.stage == self.stage_cand:
                 self.stage_cand_count += 1
             else:
                 self.stage_cand = det.stage
                 self.stage_cand_count = 1
-            if (self.stage is None and self.stage_cand_count >= 1) or self.stage_cand_count >= 2:
+            high_conf = float(getattr(det, "stage_score", 0.0) or 0.0) >= STAGE_CONFIRM_SCORE
+            if (self.stage is None) or high_conf or self.stage_cand_count >= 2:
                 if det.stage != self.stage:
                     self.stage = det.stage
                     stage_changed = True
                 self.stage_cand = None
                 self.stage_cand_count = 0
+                self.stage_session_confirmed = True
         else:
             self.stage_cand = None
             self.stage_cand_count = 0
@@ -225,6 +232,14 @@ class Tracker:
             self.role_page = "detail"
             self.role_page_ts = now
         if det.turn is not None:
+            # 进入规划画面：若本轮选关期间从未确认过新关卡（弹窗完全没被采到），
+            # 不沿用旧关卡（否则会一直显示上一关的攻略/蒙版）
+            if prev_phase != "planning" and not self.stage_session_confirmed:
+                if self.stage is not None:
+                    self.stage = None
+                    stage_changed = True
+                self.stage_cand = None
+                self.stage_cand_count = 0
             self.phase = "planning"
             self.last_kind = "planning"
             self.last_signal_ts = now
@@ -232,7 +247,11 @@ class Tracker:
             if det.battle_view:
                 self.battle_view = det.battle_view
         elif det.title_seen:
-            self.phase = "stage_popup" if det.stage is not None else "stage_list"
+            new_phase = "stage_popup" if det.stage is not None else "stage_list"
+            if new_phase == "stage_list" and prev_phase not in ("stage_list", "stage_popup"):
+                # 进入关卡列表：开启新一轮选关，需重新从弹窗确认目标关卡
+                self.stage_session_confirmed = False
+            self.phase = new_phase
             self.last_kind = "popup" if det.stage is not None else "list"
             self.last_signal_ts = now
             self.in_tactics = True

@@ -448,9 +448,9 @@ class ImmersionFilterBar(QWidget):
         self._on_toggle = on_toggle
         self._selected: set[str] = set()
         self._rects: list[tuple[str, float, float, float, float]] = []
+        # 不置顶：由主窗口插在游戏窗口正上方，其它程序窗口激活时会自然盖住
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -537,16 +537,16 @@ class ImmersionFilterBar(QWidget):
 
 
 class ImmersionExitBar(QWidget):
-    """沉浸模式下的小悬浮「退出沉浸」按钮（可点击、始终置顶）。"""
+    """沉浸模式下的小悬浮「退出沉浸」按钮（可点击；仅贴在游戏上方，不全局置顶）。"""
 
     W, H = 108, 28
 
     def __init__(self, on_exit: Callable[[], None]) -> None:
         super().__init__()
         self._on_exit = on_exit
+        # 不置顶：主窗口按 z-order 插在游戏窗口正上方，其它程序窗口可自然遮挡
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)

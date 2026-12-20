@@ -103,7 +103,7 @@ class TrackerThread(QThread):
                 det = detector.detect(frame)
                 st = tracker.update(det)
                 self.state_changed.emit(st)
-                self._sleep(0.10)
+                self._sleep(0.04)
         except Exception as exc:  # noqa: BLE001
             print("TrackerThread stopped with error:", exc)
 
@@ -205,11 +205,16 @@ class RoleScanThread(QThread):
     - 用网格可视区灰度特征（约 0.4x）帧间相位相关 + 中间条带模板匹配双路估垂直位移，
       经 RoleScrollTracker 异常守卫（单帧异常保持/连续异常隐藏/画面突变立即隐藏）
       累加 track dy → ROLE_SCAN.update_offset：画框随列表滚动实时平移，不等重新 OCR；
-    - 画面静止（约 0.16~0.30s 未滚动，缩略稳定）后把帧交给内部 OCR 工作线程
-      识别角色名（0.3~1.4s，期间检测线程继续更新滚动偏移）；
+    - 滚动时立即取消正在跑的过期 OCR（避免旧整屏扫描拖慢新扫描）；连续静止
+      约 0.10~0.18s 后把帧交给内部 OCR 工作线程；
+    - OCR 优先复用上次扫描结果中仍可见且内容未变的卡片（按追踪偏移对齐 + 名字行
+      缩略签名校验），只识别新滚入/变化的卡片（通常 9 张 ≈0.4s，首次全屏约 1.5s）；
     - OCR 完成后只有画面仍与扫描帧一致（缩略差 <=9 且相位位移 <=1.5px）才提交结果
       （滚动/换页过的结果丢弃）。
     """
+
+    STABLE_FAST = 0.10   # 连续静止最短时间（缩略稳定且达到该时长）
+    STABLE_SLOW = 0.18   # 静止兜底时长（缩略动画波动时）
 
     def __init__(self, dex_provider, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -243,10 +248,11 @@ class RoleScanThread(QThread):
                     continue
                 if job is None:
                     break
-                _jid, page, frame, sig = job
+                _jid, page, frame, sig, cache_cards, cache_offset, cancel_evt = job
 
                 def _cancel() -> bool:
-                    return self._stop.is_set() or scan.active_page != page
+                    return (self._stop.is_set() or scan.active_page != page
+                            or cancel_evt.is_set())
 
                 try:
                     dex = self._dex_provider()
@@ -258,7 +264,8 @@ class RoleScanThread(QThread):
                             need_fn = lambda n: role_filter.need_costume_ocr(dex.by_name(n))  # noqa: E731
                         cards = role_filter.scan_role_grid_names(
                             frame, ocr.read, resolver, cancel=_cancel,
-                            read_costume_fn=ocr.read, need_costume_fn=need_fn)
+                            read_costume_fn=ocr.read, need_costume_fn=need_fn,
+                            prev_cards=cache_cards, cache_offset=cache_offset)
                     else:
                         cards = []
                 except Exception as exc:  # noqa: BLE001
@@ -275,8 +282,10 @@ class RoleScanThread(QThread):
             worker = threading.Thread(target=self._ocr_worker, daemon=True)
             worker.start()
             last_scanned = None   # (page, sig) 最近一次提交 OCR 结果对应的画面签名
+            last_cards: list[dict] = []  # 最近一次提交的原始卡片结果（供增量复用）
             pending = None        # (page, sig, since) 画面静止检测起点
             ocr_busy = False
+            active_cancel: Optional[threading.Event] = None
             tracker = role_filter.RoleScrollTracker()  # 帧间位移累计 + 异常守卫
             track_scan = None     # 跟踪基线对应的 last_scanned
             track_ok = False
@@ -284,8 +293,11 @@ class RoleScanThread(QThread):
             while not self._stop.is_set():
                 page = scan.active_page
                 if page != "grid":
+                    if active_cancel is not None:
+                        active_cancel.set()
                     pending = None
                     last_scanned = None
+                    last_cards = []
                     track_scan = None
                     track_ok = False
                     tracker.reset(None)
@@ -293,6 +305,8 @@ class RoleScanThread(QThread):
                     while True:
                         try:
                             self._job_out.get_nowait()
+                            ocr_busy = False
+                            active_cancel = None
                         except queue.Empty:
                             break
                     self._sleep(0.08)
@@ -307,16 +321,20 @@ class RoleScanThread(QThread):
                     continue
                 frame = cv2.cvtColor(np.ascontiguousarray(np.asarray(img)), cv2.COLOR_RGB2BGR)
                 sig = role_filter.grid_frame_sig(frame)
-                # A) 回收 OCR 结果：当前画面须与扫描帧内容相近且无明显位移（滚动/换页结果丢弃）
+                # A) 回收 OCR 结果：当前画面须与扫描帧内容相近且无明显位移（滚动/取消/换页结果丢弃）
                 if ocr_busy:
                     try:
                         rpage, rsig, cards = self._job_out.get_nowait()
                         ocr_busy = False
-                        ok = (not self._stop.is_set() and rpage == page and scan.active_page == page
+                        was_canceled = bool(active_cancel is not None and active_cancel.is_set())
+                        active_cancel = None
+                        ok = (not self._stop.is_set() and not was_canceled
+                              and rpage == page and scan.active_page == page
                               and role_filter.grid_sig_close(rsig, sig, tol=9.0, max_dy=1.5))
                         if ok:
                             scan.set_cards(page, cards)
                             last_scanned = (page, rsig)
+                            last_cards = [dict(c) for c in cards]
                             pending = None
                             track_scan = None
                             track_ok = False
@@ -325,6 +343,7 @@ class RoleScanThread(QThread):
                 # B) 实时滚动偏移：网格区域灰度相位相关 + 中间条带模板匹配双路估帧间位移
                 #    （不再依赖角色名行锚点，无行距周期/白发卡图/出战中遮罩歧义）
                 moved = False
+                scrolling = False
                 est_ok = False
                 if last_scanned is not None and last_scanned[0] == page:
                     if track_scan is not last_scanned:
@@ -339,20 +358,28 @@ class RoleScanThread(QThread):
                                 scan.update_offset(page, tdy)
                             moved = step is not None and abs(step) >= float(
                                 role_filter.GRID_SCROLL["min_dy"])
+                            scrolling = moved
                         elif status == "lost":
                             scan.update_offset(page, None)
+                            last_cards = []  # 旧卡片与画面失去对应，缓存作废
                             track_ok = False
                             moved = True
+                            scrolling = True
                         else:  # hold：单帧异常不更新，保持上次可信位置
                             moved = True
                     else:
                         # 已失去旧框对应（lost）→ 用缩略差异检测是否仍在滚动
                         moved = prev_sig is not None and \
                             role_filter.frame_diff(prev_sig, sig) > 3.5
+                        scrolling = moved
                 else:
                     moved = prev_sig is not None and \
                         role_filter.frame_diff(prev_sig, sig) > 3.5
+                    scrolling = moved
                 prev_sig = sig
+                # 滚动时立即通知正在跑的旧 OCR 中止（避免旧整屏扫描阻塞新扫描）
+                if ocr_busy and scrolling and active_cancel is not None:
+                    active_cancel.set()
                 # C) 当前画面已是最新扫描结果且无滚动偏移 → 跳过
                 if last_scanned is not None and last_scanned[0] == page \
                         and track_ok and track_scan is last_scanned and est_ok \
@@ -361,7 +388,7 @@ class RoleScanThread(QThread):
                     pending = None
                     self._sleep(0.08)
                     continue
-                # D) 画面静止检测（连续静止 0.16~0.30s）→ 提交 OCR 任务
+                # D) 画面静止检测（连续静止 0.10~0.18s）→ 提交 OCR 任务
                 now = time.time()
                 if moved:
                     pending = (page, sig, now)
@@ -372,13 +399,23 @@ class RoleScanThread(QThread):
                     self._sleep(0.03)
                     continue
                 stable = (role_filter.sig_close(pending[1], sig, tol=3.5)
-                          and now - pending[2] >= 0.16) or (now - pending[2] >= 0.30)
+                          and now - pending[2] >= self.STABLE_FAST) \
+                    or (now - pending[2] >= self.STABLE_SLOW)
                 if not stable:
                     self._sleep(0.03)
                     continue
                 if not ocr_busy:
+                    cache_cards = None
+                    cache_offset = 0.0
+                    if last_cards and track_ok and last_scanned is not None \
+                            and last_scanned[0] == page:
+                        cache_cards = last_cards
+                        cache_offset = float(tracker.dy)
                     try:
-                        self._job_in.put_nowait((self._job_id, page, frame, sig))
+                        cancel_evt = threading.Event()
+                        self._job_in.put_nowait((self._job_id, page, frame, sig,
+                                                 cache_cards, cache_offset, cancel_evt))
+                        active_cancel = cancel_evt
                         self._job_id += 1
                         ocr_busy = True
                     except queue.Full:
@@ -452,9 +489,9 @@ class GuideWindow(QWidget):
 
         self._load_ui_state()
 
+        # 不使用 WindowStaysOnTopHint：由 _tick_dock/_tick_immersion 按 z-order 保持在游戏窗口
+        # 正上方；其它程序窗口激活时会自然盖住指南/顶部栏（不再遮挡其它程序）
         flags = Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint
-        if self.pinned:
-            flags |= Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setObjectName("root")
@@ -536,7 +573,7 @@ class GuideWindow(QWidget):
         self.pin_btn.setObjectName("iconBtn")
         self.pin_btn.setCheckable(True)
         self.pin_btn.setChecked(self.pinned)
-        self.pin_btn.setToolTip("窗口始终显示在游戏上方")
+        self.pin_btn.setToolTip("保持在游戏窗口上方（不全局置顶，其它程序窗口可自然盖住）")
         self.pin_btn.clicked.connect(self._on_pin_clicked)
 
         self.dock_btn = QPushButton("解除吸附")
@@ -904,6 +941,8 @@ class GuideWindow(QWidget):
             idx = self.stage_combo.findData(self.display_stage)
             if idx >= 0:
                 self.stage_combo.setCurrentIndex(idx)
+            else:
+                self.stage_combo.setCurrentIndex(-1)
         self.stage_combo.blockSignals(False)
 
     @staticmethod
@@ -1704,6 +1743,14 @@ class GuideWindow(QWidget):
                 self._rebuild_stage_combo()
                 self._rebuild_turn_buttons()
                 self._refresh_card()
+        elif st.phase == "planning" and st.stage is None:
+            # 本轮未确认关卡（选关弹窗漏检/点击过快）：不沿用旧关卡卡片与回合
+            if self.display_stage is not None or self.display_turn is not None:
+                self.display_stage = None
+                self.display_turn = None
+                self._rebuild_stage_combo()
+                self._rebuild_turn_buttons()
+                self._refresh_card()
         elif st.phase in ("stage_list", "stage_popup") and st.stage is not None:
             if self.guide.stage(st.stage) is None:
                 return
@@ -1738,7 +1785,7 @@ class GuideWindow(QWidget):
         if phase == "planning":
             turn = st.turn if st.turn is not None else st.last_turn
             if st.stage is None:
-                return (f"◐ 已识别回合 {turn} · 关卡未知（在关卡列表点一下目标关卡即可）", theme.YELLOW)
+                return (f"◐ 关卡未识别 · 已识别回合 {turn}（请回关卡列表重新点一下目标关卡）", theme.YELLOW)
             return (f"● 已跟随 · 第 {st.stage} 关 · 回合 {turn}", theme.GREEN)
         return ("○ 未在战术教材页面", theme.MUTED)
 
@@ -1800,7 +1847,12 @@ class GuideWindow(QWidget):
             return
         st = self.state
         changed = False
-        if st.stage is not None and self.guide.stage(st.stage) is not None:
+        if st.phase == "planning" and st.stage is None:
+            if self.display_stage is not None or self.display_turn is not None:
+                self.display_stage = None
+                self.display_turn = None
+                changed = True
+        elif st.stage is not None and self.guide.stage(st.stage) is not None:
             if self.display_stage != st.stage:
                 self.display_stage = st.stage
                 changed = True
@@ -1925,11 +1977,8 @@ class GuideWindow(QWidget):
             pass
 
     def _on_pin_clicked(self, checked: bool) -> None:
+        # 不再切换系统全局置顶（会遮挡其它程序）；仅控制是否保持在游戏窗口上方
         self.pinned = bool(checked)
-        visible = self.isVisible()
-        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self.pinned)
-        if visible:
-            self.show()
         self._save_ui_state()
 
     def _on_dock_clicked(self) -> None:
@@ -2036,9 +2085,6 @@ class GuideWindow(QWidget):
             gt.fast_active = is_grid
             if not self.overlay.isVisible():
                 self.overlay.show()
-            # 把蒙版层插在游戏窗口正上方的 z-order 位置（不用 always-on-top）：
-            # 其它程序窗口盖住游戏时会自然盖住蒙版，不会画到别的窗口上面
-            self._place_overlay_above_game(info)
         # 退出按钮：优先贴在游戏窗口标题栏右侧（不挡游戏内容），放不下时贴客户区右上角
         scan_page_active = bool(
             self._imm_payload is not None
@@ -2072,29 +2118,78 @@ class GuideWindow(QWidget):
                     self.filter_bar.hide()
         if not self.exit_bar.isVisible():
             self.exit_bar.show()
+        # 蒙版层 / 退出按钮 / 筛选条统一按 z-order 插在游戏窗口正上方（不全局置顶；
+        # 其它程序窗口在前台时自然盖住它们，不遮挡其它程序）
+        self._place_overlay_above_game(info)
 
-    def _place_overlay_above_game(self, info) -> None:
-        """用 Win32 SetWindowPos 把蒙版层紧插在游戏窗口正上方的 z-order 位置。
+    @staticmethod
+    def _foreground_is_game(info) -> bool:
+        """当前前台窗口是否为游戏窗口（或游戏同名根窗口）。"""
+        if info is None:
+            return False
+        try:
+            u = ctypes.windll.user32
+            u.GetForegroundWindow.restype = ctypes.c_void_p
+            u.GetAncestor.restype = ctypes.c_void_p
+            u.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            fg = int(u.GetForegroundWindow() or 0)
+            if not fg:
+                return False
+            game = int(info.hwnd)
+            if fg == game:
+                return True
+            root = int(u.GetAncestor(ctypes.c_void_p(fg), 2) or 0)  # GA_ROOT=2
+            return root == game
+        except Exception:
+            return False
 
-        注意 hWndInsertAfter 的语义是“排在这个窗口之后（其下方）”，所以要让蒙版层位于游戏
-        之上、且仍在任何盖住游戏的其它窗口之下，应插入到“游戏窗口正上方那个窗口”的后面。
-        不使用 always-on-top：别的程序窗口激活/盖到游戏上时自然会连蒙版一起盖住。
-        """
-        if self.overlay is None or info is None:
-            return
+    @staticmethod
+    def _window_above_game(hwnd_target: int, hwnd_game: int) -> bool:
+        """目标窗口当前是否已在游戏窗口上方（沿 z-order 向上查找，避免每 tick 重复挪动）。"""
         try:
             u = ctypes.windll.user32
             u.GetWindow.restype = ctypes.c_void_p
             u.GetWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-            hwnd_overlay = int(self.overlay.winId())
-            hwnd_game = int(info.hwnd)
+            cur = int(hwnd_game)
+            for _ in range(256):
+                prev = u.GetWindow(ctypes.c_void_p(cur), 3)  # GW_HWNDPREV
+                if not prev:
+                    return False
+                cur = int(prev)
+                if cur == int(hwnd_target):
+                    return True
+            return False
+        except Exception:
+            return False
+
+    def _place_window_above_game(self, hwnd_target: int, info) -> None:
+        """用 Win32 SetWindowPos 把窗口插在游戏窗口正上方的 z-order 位置（不全局置顶）。
+
+        - 仅当游戏窗口在前台时维护：其它程序在前台时不动，普通窗口层级下它们自然在上面；
+          这样指南主窗口、沉浸退出/筛选条、蒙版都不会遮挡其它程序窗口。
+        - hWndInsertAfter 语义是“插到该窗口之后（其下方）”：插到“游戏正上方那个窗口”之后
+          即位于游戏之上、该窗口之下；已在游戏上方则跳过。
+        """
+        if not hwnd_target or info is None:
+            return
+        try:
+            game = int(info.hwnd)
+            hwnd_target = int(hwnd_target)
+            if hwnd_target == game:
+                return
+            if not self._foreground_is_game(info):
+                return
+            if self._window_above_game(hwnd_target, game):
+                return
+            u = ctypes.windll.user32
+            u.GetWindow.restype = ctypes.c_void_p
+            u.GetWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            u.GetWindowLongW.restype = ctypes.c_long
             GW_HWNDPREV = 3
             GWL_EXSTYLE = -20
             WS_EX_TOPMOST = 0x00000008
-            prev = u.GetWindow(ctypes.c_void_p(hwnd_game), GW_HWNDPREV)
+            prev = u.GetWindow(ctypes.c_void_p(game), GW_HWNDPREV)
             prev_hwnd = int(prev) if prev else 0
-            if prev_hwnd == hwnd_overlay:
-                return  # 已经紧贴在游戏窗口正上方
             if not prev_hwnd or (u.GetWindowLongW(ctypes.c_void_p(prev_hwnd), GWL_EXSTYLE) & WS_EX_TOPMOST):
                 insert_after = None  # HWND_TOP：放到普通窗口层最顶（仍在所有置顶窗口之下）
             else:
@@ -2103,13 +2198,20 @@ class GuideWindow(QWidget):
             SWP_NOMOVE = 0x0002
             SWP_NOACTIVATE = 0x0010
             u.SetWindowPos(
-                ctypes.c_void_p(hwnd_overlay),
+                ctypes.c_void_p(hwnd_target),
                 ctypes.c_void_p(insert_after) if insert_after else None,
                 0, 0, 0, 0,
                 SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
             )
         except Exception:
             pass
+
+    def _place_overlay_above_game(self, info) -> None:
+        if self.overlay is None:
+            return
+        for w in (self.overlay, self.exit_bar, self.filter_bar):
+            if w is not None and w.isVisible():
+                self._place_window_above_game(int(w.winId()), info)
 
     @staticmethod
     def _lattice_sig(lat) -> Optional[tuple]:
@@ -2284,13 +2386,16 @@ class GuideWindow(QWidget):
         }
 
     def _tick_dock(self, force: bool = False) -> None:
-        info = W.find_game_window() if (self.docked or self.immersion) else None
+        info = W.find_game_window() if (self.docked or self.immersion or self.pinned) else None
         if self.immersion:
             self._tick_immersion(info)
             return  # 沉浸模式下侧边窗口隐藏，不参与吸附
-        if not self.docked:
-            return
         if info is None:
+            return
+        if not self.docked:
+            # 未吸附但“保持在游戏上方”：仅在游戏前台时维护 z-order（不全局置顶）
+            if self.pinned and not info.minimized and self.isVisible():
+                self._place_window_above_game(int(self.winId()), info)
             return
         if info.minimized:
             if self.isVisible():
@@ -2335,6 +2440,9 @@ class GuideWindow(QWidget):
         if self.x() != target_x or self.y() != target_y:
             self.move(target_x, target_y)
         self._first_dock = False
+        # pinned：保持在游戏窗口上方（仅当游戏在前台时按 z-order 插入；其它程序可自然盖住）
+        if self.pinned:
+            self._place_window_above_game(int(self.winId()), info)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         et = event.type()

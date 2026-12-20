@@ -25,6 +25,10 @@
 - **不遮挡其它程序**：指南主窗口、沉浸退出/筛选条与蒙版均不全局置顶，仅在游戏位于前台时按窗口层级贴在游戏上方；切换到其它程序时自然被盖住。
 - **自动更新与离线缓存**：攻略与角色图鉴从 gamekee 拉取并本地缓存，启动时增量检查更新；支持手动刷新。
 
+<img width="2106" height="1184" alt="image" src="https://github.com/user-attachments/assets/7e587c79-097e-4ee1-ace3-c67aa852b20d" />
+<img width="2108" height="1216" alt="image" src="https://github.com/user-attachments/assets/7f1cedbb-4f5e-4328-b580-6d4fdce4d703" />
+<img width="2106" height="1184" alt="image" src="https://github.com/user-attachments/assets/5fee4f59-56d6-4569-91e8-e7362c6e8f4d" />
+
 ---
 
 ## 快速开始

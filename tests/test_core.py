@@ -515,6 +515,22 @@ class TestImmersion(unittest.TestCase):
         empty_costume = SimpleNamespace(name="", position="", grade="", advice="", tags=[], graduation_level="", tiers=[])
         self.assertIsNone(imm.build_costume_labels(empty_role, empty_costume, None))
 
+    def test_costume_panel_bottom_anchor(self):
+        """服装页标签面板底边锚定在右下空白区（不遮挡长技能描述/范围框/强化按钮）。"""
+        from bd2guide import immersion as imm
+        p = imm.COSTUME_PANEL
+        # 底边在强化按钮（参考 y≈924 起）上方，且在右栏空白区内
+        self.assertLessEqual(p["bottom"], 905.0)
+        self.assertGreaterEqual(p["bottom"], 880.0)
+        # 4 行完整标签（约 195 高）顶边 ≈ 705：在实测最长常规技能内容（约 691）下方
+        top_full = imm.costume_panel_top(195.0)
+        self.assertAlmostEqual(top_full, 705.0, places=3)
+        self.assertGreaterEqual(top_full, 691.0)
+        # 更矮的面板仍贴住底边（向下靠），不会跑到内容中间
+        self.assertAlmostEqual(imm.costume_panel_top(125.0), 775.0, places=3)
+        # 极端高面板不会跑出右栏上方
+        self.assertEqual(imm.costume_panel_top(900.0), p["y_min"])
+
 
 class TestTracker(unittest.TestCase):
     def test_full_flow(self):

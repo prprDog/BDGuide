@@ -294,7 +294,6 @@ class ImmersionOverlay(QWidget):
         if not rows:
             return
         x0 = imm.COSTUME_PANEL["x"]
-        y0 = imm.COSTUME_PANEL["y"]
         w = imm.COSTUME_PANEL["w"]
         scale = max(0.85, min(1.3, (sx + sy) / 2.0))
         pad = 14.0
@@ -330,6 +329,8 @@ class ImmersionOverlay(QWidget):
             if row_used:
                 flow_y += chip_h + row_gap
         total_h = flow_y - row_gap + pad
+        # 底边锚定在右栏空白区下沿（强化按钮上方）：技能描述再长也不会被面板遮挡
+        y0 = imm.costume_panel_top(total_h)
 
         # ---- 面板背景（与行动顺序列表同款深色半透明 + 金色描边）----
         panel = QRectF(x0 * sx, y0 * sy, w * sx, total_h * sy)

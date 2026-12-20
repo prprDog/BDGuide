@@ -149,8 +149,10 @@ class CornerTrackThread(QThread):
     """沉浸模式快速角标跟踪线程（约 15fps）：镜头被拖动时让格子蒙版实时跟随。
 
     纯外部：截取游戏窗口画面 → 调用共享 immersion.GRID_TRACK.track()：
-    用上一帧的 6 个内部十字角标图案模板在本帧匹配 + 单应拟合；失败时依次用内置白色
-    角标模板重捕获、相位相关粗估平移、默认机位锚点（镜头复位/重进关）兜底。
+    先由帧间相位相关预测整帧平移（扣 0.5px y 偏置），再在预测位置 ±14px 内用上一帧
+    6 个内部十字角标图案模板 / 内置白色角标模板匹配 + 单应拟合；大位移再用纹理模板复核；
+    失败时保持上次可信位置并累计预测残差，用内置模板 ±22px 重捕获；连续失败约 0.35s
+    标记 lost（界面隐藏格子蒙版，退出按钮保留）；镜头静止时每 ~0.8s 低频绝对纠漂。
     界面每 16ms tick 读取并刷新蒙版。
     """
 
@@ -200,11 +202,13 @@ class RoleScanThread(QThread):
     """角色界面（更换角色网格 / 角色详情左侧竖列）角色名扫描 + 滚动实时跟踪线程。
 
     主循环（检测线程）高频截图（约 13fps）：
-    - 用锚点（网格角色名行顶 / 竖列头像中心）估计当前相对上次扫描帧的滚动偏移
-      → ROLE_SCAN.update_offset：画框随列表滚动实时平移，不等重新 OCR；
-    - 画面稳定（锚点位置/画面 0.16~0.30s 未变）后把帧交给内部 OCR 工作线程
+    - 用网格可视区灰度特征（约 0.4x）帧间相位相关 + 中间条带模板匹配双路估垂直位移，
+      经 RoleScrollTracker 异常守卫（单帧异常保持/连续异常隐藏/画面突变立即隐藏）
+      累加 track dy → ROLE_SCAN.update_offset：画框随列表滚动实时平移，不等重新 OCR；
+    - 画面静止（约 0.16~0.30s 未滚动，缩略稳定）后把帧交给内部 OCR 工作线程
       识别角色名（0.3~1.4s，期间检测线程继续更新滚动偏移）；
-    - OCR 完成后只有画面仍与扫描帧一致才提交结果（滚动/换页过的结果丢弃）。
+    - OCR 完成后只有画面仍与扫描帧一致（缩略差 <=9 且相位位移 <=1.5px）才提交结果
+      （滚动/换页过的结果丢弃）。
     """
 
     def __init__(self, dex_provider, parent: Optional[QWidget] = None) -> None:
@@ -225,18 +229,6 @@ class RoleScanThread(QThread):
             if left <= 0:
                 break
             time.sleep(min(0.01, left))
-
-    @staticmethod
-    def _rows_equal(a, b, tol: float = 1.5) -> bool:
-        try:
-            if len(a) != len(b):
-                return False
-            for x, y in zip(a, b):
-                if len(x) != len(y) or any(abs(float(u) - float(v)) > tol for u, v in zip(x, y)):
-                    return False
-            return True
-        except Exception:
-            return False
 
     def _ocr_worker(self) -> None:
         """内部 OCR 工作线程：识别角色名 → 结果放 _job_out（由检测线程校验后提交）。"""
@@ -283,14 +275,12 @@ class RoleScanThread(QThread):
             worker = threading.Thread(target=self._ocr_worker, daemon=True)
             worker.start()
             last_scanned = None   # (page, sig) 最近一次提交 OCR 结果对应的画面签名
-            pending = None        # (page, sig, since) 画面稳定检测起点
+            pending = None        # (page, sig, since) 画面静止检测起点
             ocr_busy = False
-            # 滚动增量跟踪：相邻帧锚点位移累加（小位移无整行歧义），扫描提交后归零
-            track_scan = None
+            tracker = role_filter.RoleScrollTracker()  # 帧间位移累计 + 异常守卫
+            track_scan = None     # 跟踪基线对应的 last_scanned
             track_ok = False
-            track_dy = 0.0
-            track_prev_anchors = None
-            track_prev_small = None
+            prev_sig = None
             while not self._stop.is_set():
                 page = scan.active_page
                 if page != "grid":
@@ -298,7 +288,8 @@ class RoleScanThread(QThread):
                     last_scanned = None
                     track_scan = None
                     track_ok = False
-                    track_dy = 0.0
+                    tracker.reset(None)
+                    prev_sig = None
                     while True:
                         try:
                             self._job_out.get_nowait()
@@ -316,67 +307,73 @@ class RoleScanThread(QThread):
                     continue
                 frame = cv2.cvtColor(np.ascontiguousarray(np.asarray(img)), cv2.COLOR_RGB2BGR)
                 sig = role_filter.grid_frame_sig(frame)
-                # A) 回收 OCR 结果：只接受与当前画面一致的（滚动/换页过的结果丢弃）
+                # A) 回收 OCR 结果：当前画面须与扫描帧内容相近且无明显位移（滚动/换页结果丢弃）
                 if ocr_busy:
                     try:
                         rpage, rsig, cards = self._job_out.get_nowait()
                         ocr_busy = False
-                        # 锚点行位置一致 + 缩略图未大变（容忍卡片待机动画的几像素差异；滚动会移行）
                         ok = (not self._stop.is_set() and rpage == page and scan.active_page == page
-                              and self._rows_equal(rsig[0], sig[0], tol=2.0)
-                              and role_filter.sig_close(rsig, sig, tol=9.0))
+                              and role_filter.grid_sig_close(rsig, sig, tol=9.0, max_dy=1.5))
                         if ok:
                             scan.set_cards(page, cards)
                             last_scanned = (page, rsig)
                             pending = None
+                            track_scan = None
+                            track_ok = False
                     except queue.Empty:
                         pass
-                # B) 实时滚动偏移：旧卡片框随列表滚动逐帧平移（不用等重新 OCR）
-                #    用相邻帧锚点位移增量累加（帧间位移小，无整行 pitch 歧义）；
-                #    帧间无法匹配且画面变化大 → 旧框隐藏（lost），等稳定后新扫描提交再显示。
+                # B) 实时滚动偏移：网格区域灰度相位相关 + 中间条带模板匹配双路估帧间位移
+                #    （不再依赖角色名行锚点，无行距周期/白发卡图/出战中遮罩歧义）
+                moved = False
+                est_ok = False
                 if last_scanned is not None and last_scanned[0] == page:
                     if track_scan is not last_scanned:
                         track_scan = last_scanned
                         track_ok = True
-                        track_dy = 0.0
-                        track_prev_anchors = last_scanned[1][0]
-                        track_prev_small = last_scanned[1][1]
+                        tracker.reset(last_scanned[1])
                     if track_ok:
-                        ddy = role_filter.estimate_scroll_dy(track_prev_anchors, sig[0])
-                        if ddy is not None and abs(ddy) > 1500.0:
-                            ddy = None
-                        if ddy is None:
-                            try:
-                                diff = float(np.abs(sig[1] - track_prev_small).mean())
-                            except Exception:
-                                diff = 0.0
-                            if diff > 6.0:
-                                scan.update_offset(page, None)
-                                track_ok = False
-                        else:
-                            if abs(ddy) > 0.05:
-                                track_dy += ddy
-                            scan.update_offset(page, track_dy)
-                        track_prev_anchors = sig[0]
-                        track_prev_small = sig[1]
-                # C) 当前画面是否已是最新扫描结果 → 跳过
+                        status, tdy, step = tracker.update(sig)
+                        if status == "ok":
+                            est_ok = True
+                            if tdy is not None:
+                                scan.update_offset(page, tdy)
+                            moved = step is not None and abs(step) >= float(
+                                role_filter.GRID_SCROLL["min_dy"])
+                        elif status == "lost":
+                            scan.update_offset(page, None)
+                            track_ok = False
+                            moved = True
+                        else:  # hold：单帧异常不更新，保持上次可信位置
+                            moved = True
+                    else:
+                        # 已失去旧框对应（lost）→ 用缩略差异检测是否仍在滚动
+                        moved = prev_sig is not None and \
+                            role_filter.frame_diff(prev_sig, sig) > 3.5
+                else:
+                    moved = prev_sig is not None and \
+                        role_filter.frame_diff(prev_sig, sig) > 3.5
+                prev_sig = sig
+                # C) 当前画面已是最新扫描结果且无滚动偏移 → 跳过
                 if last_scanned is not None and last_scanned[0] == page \
-                        and self._rows_equal(last_scanned[1][0], sig[0], tol=2.0) \
+                        and track_ok and track_scan is last_scanned and est_ok \
+                        and abs(tracker.dy) <= 1.0 \
                         and role_filter.sig_close(last_scanned[1], sig, tol=12.0):
                     pending = None
                     self._sleep(0.08)
                     continue
-                # D) 画面稳定检测（锚点位置 0.16~0.30s 未变）→ 提交 OCR 任务
+                # D) 画面静止检测（连续静止 0.16~0.30s）→ 提交 OCR 任务
                 now = time.time()
-                if pending is not None and pending[0] == page \
-                        and self._rows_equal(pending[1][0], sig[0], tol=1.3):
-                    stable = (role_filter.sig_close(pending[1], sig, tol=3.5) and now - pending[2] >= 0.16) \
-                             or (now - pending[2] >= 0.30)
-                    if not stable:
-                        self._sleep(0.03)
-                        continue
-                else:
+                if moved:
                     pending = (page, sig, now)
+                    self._sleep(0.03)
+                    continue
+                if pending is None or pending[0] != page:
+                    pending = (page, sig, now)
+                    self._sleep(0.03)
+                    continue
+                stable = (role_filter.sig_close(pending[1], sig, tol=3.5)
+                          and now - pending[2] >= 0.16) or (now - pending[2] >= 0.30)
+                if not stable:
                     self._sleep(0.03)
                     continue
                 if not ocr_busy:
@@ -2141,11 +2138,14 @@ class GuideWindow(QWidget):
         view = st.battle_view if st.battle_view in ("2d", "3d") else "3d"
         gt = imm_core.GRID_TRACK
         if st.phase == "planning" and st.turn_live:
-            # 格子位置来自共享跟踪状态：识别线程精修 / 快速角标跟踪线程随拖动实时更新
+            # 格子位置来自共享跟踪状态：识别线程精修 / 快速角标跟踪线程随拖动实时更新；
+            # 连续跟踪失败（lost）时 grid_ready=False → 隐藏格子蒙版（行动顺序列表保留）
             lat = gt.lattice(view)
-            sig = (gt.version(view), self._lattice_sig(lat))
+            ready = bool(gt.tracking_ok(view))
+            sig = (gt.version(view), ready, self._lattice_sig(lat))
         else:
             lat = None
+            ready = False
             sig = None
         if key != self._imm_payload_key:
             self._imm_payload_key = key
@@ -2154,15 +2154,17 @@ class GuideWindow(QWidget):
             if self._imm_payload is not None \
                     and (self._imm_payload.get("kind") or "planning") == "planning":
                 self._imm_payload["lattice"] = lat
+                self._imm_payload["grid_ready"] = ready
             if self.overlay is not None:
                 self.overlay.set_payload(self._imm_payload)
             return
-        # 同一回合内格子跟踪持续更新（拖动画面/慢通道精修）→ 轻量刷新蒙版里的格点表
+        # 同一回合内格子跟踪持续更新（拖动画面/慢通道精修/lost 隐藏）→ 轻量刷新蒙版里的格点表
         if self._imm_payload is not None \
                 and (self._imm_payload.get("kind") or "planning") == "planning" \
                 and sig != self._imm_lattice_sig:
             self._imm_lattice_sig = sig
             self._imm_payload["lattice"] = lat
+            self._imm_payload["grid_ready"] = ready
             if self.overlay is not None:
                 self.overlay.set_payload(self._imm_payload)
 

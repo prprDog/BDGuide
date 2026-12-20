@@ -569,8 +569,139 @@ def _region_thumb(frame_bgr, viewport, size: tuple[int, int]):
     return cv2.resize(roi, size, interpolation=cv2.INTER_AREA).astype(np.float32)
 
 
+# 角色网格滚动实时跟踪：网格可视区灰度缩到约 0.4x 做帧间相位相关（纯垂直平移），
+# 再用中间条带模板匹配做第二路校验（两路差 >4px 视为不可信）。不依赖角色名行检测锚点，
+# 不受白发/白衣卡图、“出战中”遮罩、行距周期性或整行位移歧义影响。
+GRID_SCROLL = {
+    "scale": 0.4,           # 特征图缩放比例（网格 ROI 实际像素 → 特征小图像素）
+    "min_dy": 0.3,          # 参考 px；低于该值视为静止（不累计，防亚像素漂移）
+    "max_dy_frac": 0.45,    # 单帧位移上限 = 网格视口高度 * 该比例
+    "max_dx": 3.0,          # 参考 px；只允许近似纯垂直滚动，水平漂移超限视为异常
+    "phase_resp_min": 0.15, # 相位相关最低响应
+    "strip_score_min": 0.50,# 中间条带模板匹配最低归一化相关
+    "agree_px": 4.0,        # 相位相关与条带模板位移的一致性阈值（参考 px）
+    "thumb_change": 6.0,    # 相邻帧缩略图平均绝对差 > 该值且位移≈0 → 画面内容突变
+    "lost_ticks": 5,        # 连续异常帧数 → 隐藏旧框（约 13fps 下 ~0.4s）
+}
+
+
+def frame_diff(sig_a, sig_b) -> float:
+    """两个页面签名缩略图的平均绝对差；形状不一致/缺失返回 inf。"""
+    try:
+        ta, tb = sig_a[1], sig_b[1]
+        if ta is None or tb is None or getattr(ta, "shape", None) != getattr(tb, "shape", None):
+            return float("inf")
+        return float(np.abs(ta - tb).mean())
+    except Exception:
+        return float("inf")
+
+
+def grid_scroll_feature(frame_bgr) -> Optional[dict]:
+    """提取网格可视区的灰度缩小特征（约 0.4x，float32），供帧间位移估计。"""
+    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
+        return None
+    try:
+        import cv2
+        H, W = frame_bgr.shape[:2]
+        sx, sy = W / REF_W, H / REF_H
+        vx1, vy1, vx2, vy2 = ROLE_GRID["viewport"]
+        x1, x2 = max(0, int(round(vx1 * sx))), min(W, int(round(vx2 * sx)))
+        y1, y2 = max(0, int(round(vy1 * sy))), min(H, int(round(vy2 * sy)))
+        if x2 - x1 < 16 or y2 - y1 < 16:
+            return None
+        gray = cv2.cvtColor(frame_bgr[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+        sc = float(GRID_SCROLL["scale"])
+        small = cv2.resize(gray, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA)
+        if small.shape[0] < 24 or small.shape[1] < 24:
+            return None
+        small = np.ascontiguousarray(small.astype(np.float32))
+        return {"img": small, "scale_y": float(small.shape[0]) / float(vy2 - vy1),
+                "height_ref": float(vy2 - vy1), "width_ref": float(vx2 - vx1)}
+    except Exception:
+        return None
+
+
+def estimate_scroll_shift(prev_feat: Optional[dict], cur_feat: Optional[dict]) -> Optional[dict]:
+    """双路估计两帧网格区域的垂直滚动位移（参考 px，新帧相对旧帧，向下为正）。
+
+    - 路 1：全网格特征图相位相关（Hanning 窗；OpenCV phaseCorrelate 存在恒定 0.5px
+      向下偏置，显式扣除），给出 dy/dx/响应；
+    - 路 2：中间横条带模板匹配（在限定水平范围内匹配，防横向错配），给出 dy/响应；
+    - 有效路要求响应达标、|dx|<=3、|dy|<=视口高度*45%；
+      两路都有效但 dy 差 >4px → 视为不可信返回 None；仅一路有效时采用该路。
+    """
+    if not prev_feat or not cur_feat:
+        return None
+    a, b = prev_feat.get("img"), cur_feat.get("img")
+    if a is None or b is None or getattr(a, "shape", None) != getattr(b, "shape", None):
+        return None
+    try:
+        import cv2
+        h, w = a.shape[:2]
+        sy = float(prev_feat.get("scale_y") or 1.0)
+        max_dy = float(prev_feat.get("height_ref") or ROLE_GRID["viewport"][3]) \
+            * float(GRID_SCROLL["max_dy_frac"])
+        max_dx = float(GRID_SCROLL["max_dx"])
+        win = cv2.createHanningWindow((w, h), cv2.CV_32F)
+        (dx_s, dy_s), resp = cv2.phaseCorrelate(a, b, win)
+        dx_s = float(dx_s)
+        dy_s = float(dy_s) - 0.5  # 扣除 OpenCV 相位相关 0.5px 偏置
+        dx_p, dy_p, resp = dx_s / sy, dy_s / sy, float(resp)
+        valid_p = (resp >= GRID_SCROLL["phase_resp_min"]
+                   and abs(dx_p) <= max_dx and abs(dy_p) <= max_dy)
+        # 路 2：中间条带模板匹配（水平仅允许 ±max_dx，避免横向错配）
+        dy_m = None
+        score_m = 0.0
+        valid_m = False
+        try:
+            bh = max(24, int(round(h * 0.34)))
+            ty0 = max(0, (h - bh) // 2)
+            x0, x1 = int(w * 0.14), int(w * 0.86)
+            if x1 - x0 >= 16:
+                tpl = a[ty0:ty0 + bh, x0:x1]
+                mx_s = max(1, int(np.ceil(max_dx * sy)))
+                sx0, sx1 = max(0, x0 - mx_s), min(w, x1 + mx_s)
+                search = b[:, sx0:sx1]
+                if search.shape[0] >= tpl.shape[0] and search.shape[1] >= tpl.shape[1]:
+                    res = cv2.matchTemplate(search, tpl, cv2.TM_CCOEFF_NORMED)
+                    _mn, mxv, _ml, loc = cv2.minMaxLoc(res)
+                    score_m = float(mxv)
+                    dy_m = float(loc[1] - ty0) / sy
+                    dx_m = float(loc[0] - (x0 - sx0)) / sy
+                    valid_m = (score_m >= GRID_SCROLL["strip_score_min"]
+                               and abs(dx_m) <= max_dx and abs(dy_m) <= max_dy)
+        except Exception:
+            valid_m = False
+        if valid_p and valid_m:
+            if abs(dy_p - dy_m) > GRID_SCROLL["agree_px"]:
+                return None
+            dy = dy_p
+        elif valid_p:
+            dy = dy_p
+        elif valid_m:
+            dy = dy_m
+        else:
+            return None
+        return {"dy": float(dy), "dx": float(dx_p if valid_p else 0.0),
+                "resp": round(resp, 3), "match": round(score_m, 3),
+                "dy_phase": round(dy_p, 2), "dy_match": round(dy_m, 2) if dy_m is not None else None}
+    except Exception:
+        return None
+
+
 def grid_frame_sig(frame_bgr):
-    return detect_role_grid_rows(frame_bgr), _region_thumb(frame_bgr, ROLE_GRID["viewport"], (36, 28))
+    """网格页帧签名：(滚动特征 dict, 网格区域缩略图 36x28)。"""
+    return grid_scroll_feature(frame_bgr), _region_thumb(frame_bgr, ROLE_GRID["viewport"], (36, 28))
+
+
+def grid_sig_close(a, b, tol: float = 9.0, max_dy: float = 1.5) -> bool:
+    """OCR 提交校验：当前画面与扫描帧内容相近（缩略差 <= tol）且像素位移近似为 0。"""
+    if a is None or b is None:
+        return False
+    if frame_diff(a, b) > tol:
+        return False
+    est = estimate_scroll_shift(a[0], b[0])
+    return est is not None and abs(est["dy"]) <= max_dy
 
 
 def detail_frame_sig(frame_bgr):
@@ -580,11 +711,17 @@ def detail_frame_sig(frame_bgr):
 
 
 def sig_close(a, b, tol: float = 3.5) -> bool:
-    """比较两个页面签名是否视为同一稳定画面（行/头像位置一致且缩略图差异小）。"""
+    """比较两个页面签名是否视为同一稳定画面。
+
+    网格页新签名 (滚动特征 dict, 缩略图)：只比较缩略图差异；
+    详情竖列/旧格式 (锚点列表, 缩略图)：锚点位置一致且缩略图差异小。
+    """
     if a is None or b is None:
         return False
     sa, ta = a
     sb, tb = b
+    if isinstance(sa, dict) or isinstance(sb, dict) or sa is None or sb is None:
+        return frame_diff(a, b) <= tol
     if len(sa) != len(sb):
         return False
     for x, y in zip(sa, sb):
@@ -601,43 +738,71 @@ def sig_close(a, b, tol: float = 3.5) -> bool:
 
 
 # --------------------------------------------------------------------------- #
-# 列表滚动实时跟踪：由两帧锚点（角色名行顶 / 头像中心）估计垂直滚动偏移
+# 列表滚动实时跟踪器：帧间相位相关/条带匹配位移累计 + 异常守卫
 # --------------------------------------------------------------------------- #
 
-def _anchor_vals(anchors) -> list[float]:
-    vals: list[float] = []
-    for a in anchors or []:
-        try:
-            vals.append(float(a[0]))
-        except Exception:
-            pass
-    return vals
+class RoleScrollTracker:
+    """角色网格滚动跟踪状态机（纯逻辑，供 RoleScanThread 与单元测试使用）。
 
-
-def estimate_scroll_dy(prev_anchors, cur_anchors, tol: float = 3.0) -> Optional[float]:
-    """估计列表滚动位移 dy = 当前锚点位置 − 上次扫描时锚点位置（参考 px）。
-
-    网格页锚点为名字行顶 (top, bottom)，详情竖列为头像中心 (cy, top, bot)，均取 [0]。
-    自由像素滚动时各行整体平移同一 dy：对两帧锚点两两作差，取出现最多的差值簇；
-    至少 2 对行匹配（仅 1 行时允许 1 对）才可信。滚动超过一屏、行/头像无重叠时返回 None。
+    - 正常位移逐帧累计 → 调用方 update_offset 平移旧卡片框；
+    - 单帧异常（位移估计不可信/超限/双路不一致）→ hold：不更新累计也不改基线，
+      保持上次可信位置；连续异常达到 lost_ticks → lost（隐藏旧框）；
+    - 位移≈0 但画面内容突变（缩略差大）→ 立即 lost（旧框已不对应当前内容）；
+    - reset(sig) 以新扫描帧为新基线（偏移归零）。
     """
-    pv = _anchor_vals(prev_anchors)
-    cv = _anchor_vals(cur_anchors)
-    if not pv or not cv:
-        return None
-    diffs = [c - p for p in pv for c in cv]
-    best_d = 0.0
-    best_n = 0
-    for d in diffs:
-        cluster = [x for x in diffs if abs(x - d) <= tol]
-        n = len(cluster)
-        if n > best_n:
-            best_n = n
-            best_d = sum(cluster) / n
-    # 至少 2 对锚点匹配才可信（单对无法区分“同一行平移”与“换成了另一行”）
-    if best_n < 2:
-        return None
-    return float(best_d)
+
+    def __init__(self) -> None:
+        self.dy = 0.0
+        self.bad = 0
+        self.lost = False
+        self._prev = None
+
+    def reset(self, sig=None) -> None:
+        self.dy = 0.0
+        self.bad = 0
+        self.lost = False
+        self._prev = sig
+
+    def _fail(self):
+        self.bad += 1
+        if self.bad >= int(GRID_SCROLL["lost_ticks"]):
+            self.lost = True
+            return "lost", None, None
+        return "hold", None, None
+
+    def update(self, sig) -> tuple[str, Optional[float], Optional[float]]:
+        """输入当前帧签名；返回 (状态, 累计位移 dy, 本帧步进 step)。
+
+        状态："ok"（可更新偏移；step=0 表示静止）、"hold"（单帧异常保持）、
+        "lost"（旧框失效）。
+        """
+        if self.lost:
+            return "lost", None, None
+        if sig is None or sig[0] is None:
+            return self._fail()
+        if self._prev is None:
+            self._prev = sig
+            return "ok", self.dy, 0.0
+        prev = self._prev
+        est = estimate_scroll_shift(prev[0], sig[0])
+        diff = frame_diff(prev, sig)
+        if est is None:
+            if diff > float(GRID_SCROLL["thumb_change"]):
+                self.lost = True
+                return "lost", None, None
+            return self._fail()
+        step = float(est["dy"])
+        if abs(step) < float(GRID_SCROLL["min_dy"]):
+            if diff > float(GRID_SCROLL["thumb_change"]):
+                self.lost = True
+                return "lost", None, None
+            self.bad = 0
+            self._prev = sig
+            return "ok", self.dy, 0.0
+        self.dy += step
+        self.bad = 0
+        self._prev = sig
+        return "ok", self.dy, step
 
 
 # --------------------------------------------------------------------------- #
@@ -647,9 +812,9 @@ def estimate_scroll_dy(prev_anchors, cur_anchors, tol: float = 3.0) -> Optional[
 class RoleScanState:
     """当前角色界面页（grid/detail）、最新识别的角色卡片与实时滚动偏移（线程安全）。
 
-    - cards 保存的是「上次 OCR 扫描帧」中的 bbox；滚动时扫描线程持续用
-      estimate_scroll_dy 计算偏移并调用 update_offset → snapshot 返回平移后的 bbox，
-      让画框随列表滚动实时移动（不等重新 OCR 完成）；
+    - cards 保存的是「上次 OCR 扫描帧」中的 bbox；滚动时扫描线程通过 RoleScrollTracker
+      （帧间相位相关 + 条带模板匹配位移估计）计算累计偏移并调用 update_offset →
+      snapshot 返回平移后的 bbox，让画框随列表滚动实时移动（不等重新 OCR 完成）；
     - 滚动到与旧卡片完全无重叠（或无重叠且画面内容已变）时 update_offset(None)
       标记偏移失效，snapshot 返回空列表（隐藏旧框），等新一次扫描完成；
     - 新扫描完成 set_cards 时偏移归零并记录画面版本。

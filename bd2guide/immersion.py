@@ -303,7 +303,7 @@ def refine_lattice(frame_bgr, view: str, prior=None, search_r: float = 15.0,
 # --------------------------------------------------------------------------- #
 
 TEMPLATE_HALF_REF = 15.0      # 单个交点模板半径（参考坐标像素）
-TEMPLATE_SEARCH_REF = 40.0    # 模板匹配搜索半径（参考坐标像素；单帧可跟 40px 位移）
+TEMPLATE_SEARCH_REF = 25.0    # 模板匹配搜索半径（参考像素；< 最近交点间距一半，防跳到相邻格角标）
 TEMPLATE_SCORE_MIN = 0.35     # 匹配最低归一化相关分数
 TEMPLATE_UPDATE_SCORE = 0.55  # 达到该分数的交点才用新帧图像刷新模板（防遮挡/特效污染）
 ANCHOR_HALF_REF = 13.5        # 内置白色角标模板半宽（与 track_templates.py 一致）
@@ -361,7 +361,7 @@ def _lattice_plausible(lat, prior) -> bool:
 def refine_lattice_template(gray, view: str, prior, templates: dict, *,
                             search_ref: float = TEMPLATE_SEARCH_REF,
                             score_min: float = TEMPLATE_SCORE_MIN,
-                            spread_ref: float = 14.0, max_disp: float = 45.0,
+                            spread_ref: float = 14.0, max_disp: float = 25.0,
                             mask: bool = False, method: str = "template"):
     """用角标图案模板在当前帧匹配 6 个内部交点并拟合单应。
 
@@ -489,11 +489,18 @@ class GridTrackState:
     - lattice(view) 为 None 表示还没成功定位过 → 界面用内置标定；
     - track(frame, view) 逐帧定位，按可靠性依次尝试：
       0) 内置白色角标模板锚点：首次捕获（默认标定 ±18px 内）与周期校验（镜头复位/纠漂）；
-      1) 帧间灰度模板跟踪（上一帧角标图案在新帧匹配，不受先验位置偏置影响）；
-      2) 帧间模板失败时用内置白色角标模板以当前格点为中心重捕获；
-      3) 仍失败时相位相关粗估整帧平移，预测后再窄范围匹配；
-      无内置模板数据时退回旧的白色质心捕获/精修（单元测试 / 降级路径）。
-      失败返回 None 且保持上次格点不动（不会把错误观测写进去）；
+      1) 帧间相位相关预测整帧平移（Hanning 窗 + 扣 0.5px y 偏置）→ 以预测位置为中心
+         用内置白色角标模板（2D/3D 交点角标）/ 上一帧角标图案模板做窄范围匹配 + 单应精修；
+         搜索半径 14px 且模板跟踪默认搜索/位移上限 25px（< 最近交点间距一半），
+         避免角标周期性导致匹配到相邻格角标（整行错位）；
+      2) 相位不可用时的近静止小位移直接模板匹配（搜索/位移上限 25px）；
+      3) 帧间失败时累积相位预测残差（miss_disp）并以内置白色模板在预测位置重捕获；
+         连续失败 _FAIL_HIDE_TICKS 帧 → lost（界面隐藏格子蒙版，退出按钮仍保留），
+         恢复/重新锁定成功后自动重新显示；
+      4) 无内置模板数据时退回旧的白色质心捕获/精修（单元测试 / 降级路径）。
+      失败返回 None 且保持上次可信格点不动（不会把错误观测写进去）；
+    - 低频绝对纠漂：镜头静止时约每 0.8s 用内置白色角标模板在当前格点 ±22px 内匹配
+      6 个交点、重拟合单应并校验；与当前位置偏差 >1.2px 才采纳（避免抖动/累计漂移）；
     - set_refined 总是把最新观测写回（作为下一帧先验，吸收缓慢漂移），
       但只有格点与上次通知界面的位置相差超过 _NOTIFY_EPS 才递增 version，
       避免镜头静止时每帧亚像素抖动导致蒙版层无谓重绘；
@@ -505,8 +512,23 @@ class GridTrackState:
     _ANCHOR_SEARCH_REF = 18.0     # 锚点搜索半径（参考像素；< 半个格距，避免跳到相邻交点）
     _ANCHOR_CAPTURE_DISP = 20.0   # 初始捕获（cur 为空）允许与默认标定的平均偏差
     _ANCHOR_VERIFY_DISP = 8.0     # 周期校验只接受基本回到默认机位的结果
-    _RECAPTURE_SEARCH_REF = 22.0  # 以当前格点为中心的内置模板重捕获半径
+    _RECAPTURE_SEARCH_REF = 22.0  # 以相位预测位置为中心的内置模板重捕获半径（< 半格距）
+    _RECAPTURE_MAX_DISP = 25.0
     _ANCHOR_PERIOD = 4            # 每 N 次 track 做一次默认机位锚点校验（约 0.3s）
+    _PHASE_SEARCH_REF = 14.0      # 相位预测后的模板精修搜索半径（预测准确时只需小范围）
+    _PHASE_MAX_DISP = 25.0        # 相对相位预测位置的单应拟合平均偏差上限
+    _PHASE_RESP_MIN = 0.12        # 帧间相位相关最低响应
+    _PHASE_STEP_MAX = 180.0       # 单帧相位预测平移上限（参考 px）
+    _TEMPLATE_MAX_DISP = 25.0     # 无相位时直接模板匹配的平均位移上限（< 半格距）
+    _VERIFY_SCORE_MIN = 0.45      # 大位移相位引导结果用帧间纹理模板复核的最低分
+    _DRIFT_OFFSET = 2             # 低频纠漂相位（与默认锚点 tick%4==0 错开）
+    _DRIFT_PERIOD = 12            # 约每 12 次 track（~0.8s）做一次低频绝对纠漂
+    _DRIFT_SEARCH_REF = 22.0      # 纠漂搜索半径（< 半个交点间距 41px）
+    _DRIFT_MAX_DISP = 24.0
+    _DRIFT_CORRECT_EPS = 1.2      # 纠漂偏差超过该值才修正（参考 px）
+    _DRIFT_STATIC_EPS = 0.6       # 最近一帧观测位移 <= 该值才视为静止、允许纠漂
+    _FAIL_HIDE_TICKS = 5          # 连续跟踪失败 ~0.35s（15fps）→ 隐藏格子蒙版
+    _MISS_DISP_LIMIT = 900.0      # 相位预测残差累计限幅（参考 px）
 
     def __init__(self, builtin_templates=None) -> None:
         import threading
@@ -517,6 +539,10 @@ class GridTrackState:
         self._tpl: dict[str, Optional[dict]] = {"2d": None, "3d": None}
         self._prev_small: dict = {"2d": None, "3d": None}
         self._tick: dict[str, int] = {"2d": 0, "3d": 0}
+        self._miss: dict[str, int] = {"2d": 0, "3d": 0}
+        self._miss_disp: dict[str, tuple[float, float]] = {"2d": (0.0, 0.0), "3d": (0.0, 0.0)}
+        self._last_move: dict[str, float] = {"2d": 999.0, "3d": 999.0}
+        self._lost: dict[str, bool] = {"2d": False, "3d": False}
         # None = 首次使用时从 track_templates 懒加载；{} = 显式禁用（测试合成场景用）
         self._builtin_raw = builtin_templates
         self._builtin_px: dict = {}
@@ -536,12 +562,28 @@ class GridTrackState:
         except Exception:
             return 999.0
 
+    @staticmethod
+    def _lattice_disp(a, b) -> tuple[float, float]:
+        """格点表 a 相对 b 的平均平移量 (dx, dy)（参考 px）。"""
+        try:
+            vals = [(a[m][k][0] - b[m][k][0], a[m][k][1] - b[m][k][1])
+                    for m in range(GRID_ROWS + 1) for k in range(GRID_COLS + 1)]
+            n = float(len(vals))
+            return (sum(v[0] for v in vals) / n, sum(v[1] for v in vals) / n)
+        except Exception:
+            return 0.0, 0.0
+
     def lattice(self, view: str) -> Optional[list]:
         with self._lock:
             lat = self._lat[self._norm_view(view)]
             if lat is None:
                 return None
             return [[(float(x), float(y)) for x, y in row] for row in lat]
+
+    def tracking_ok(self, view: str) -> bool:
+        """当前格子位置是否可信（连续跟踪失败后为 False → 界面隐藏格子蒙版）。"""
+        with self._lock:
+            return not self._lost[self._norm_view(view)]
 
     def version(self, view: str) -> int:
         with self._lock:
@@ -639,9 +681,40 @@ class GridTrackState:
             builtin = self._builtin_px_locked(v, gray.shape)
             tick = self._tick[v]
             self._tick[v] = tick + 1
+            miss_disp = self._miss_disp[v]
+            prev_move = self._last_move[v]
             chosen = None
             info: dict = {"reason": "lost"}
             method = ""
+
+            # 帧间相位相关（Hanning 窗 + 扣 0.5px y 偏置）：整帧平移预测
+            phase = None
+            if cur is not None and prev_small is not None and small is not None \
+                    and prev_small.shape == small.shape:
+                try:
+                    H, W = gray.shape[:2]
+                    sh, sw = small.shape[:2]
+                    win = cv2.createHanningWindow((sw, sh), cv2.CV_32F)
+                    (pdx, pdy), presp = cv2.phaseCorrelate(prev_small, small, win)
+                    pdx = float(pdx)
+                    pdy = float(pdy) - 0.5  # OpenCV phaseCorrelate y 向 0.5px 恒定偏置
+                    # _roi_gray_small 已缩小 0.5x
+                    dxr = pdx * 2.0 * REF_W / max(1, W)
+                    dyr = pdy * 2.0 * REF_H / max(1, H)
+                    if float(presp) >= self._PHASE_RESP_MIN \
+                            and abs(dxr) <= self._PHASE_STEP_MAX \
+                            and abs(dyr) <= self._PHASE_STEP_MAX:
+                        phase = (dxr, dyr, float(presp))
+                except Exception:
+                    phase = None
+            # 预测位置 = 当前格点 + 之前失败帧累计残差 + 本帧相位平移
+            lim = self._MISS_DISP_LIMIT
+            pred_dx = max(-lim, min(lim, miss_disp[0] + (phase[0] if phase else 0.0)))
+            pred_dy = max(-lim, min(lim, miss_disp[1] + (phase[1] if phase else 0.0)))
+            pred = None
+            if cur is not None:
+                pred = [[(x + pred_dx, y + pred_dy) for x, y in row] for row in cur]
+            pred_mag = float(np.hypot(pred_dx, pred_dy))
 
             # 0) 内置白色角标模板锚点：初始捕获 / 周期校验（镜头复位、累计漂移纠正）
             anchor_due = cur is None or (tick % self._ANCHOR_PERIOD == 0)
@@ -657,48 +730,55 @@ class GridTrackState:
                     elif self._lattice_mean_diff(a_lat, cur) > 2.5:
                         chosen, info, method = a_lat, a_info, "anchor-reset"
 
-            # 1) 帧间模板匹配：上一帧角标图案在本帧先验位置附近匹配
-            if chosen is None and cur is not None and tpl:
-                lat, t_info = refine_lattice_template(gray, v, cur, tpl)
-                if lat is not None:
-                    chosen, info, method = lat, t_info, "template"
+            # 1) 相位预测 + 窄范围模板/白色角标精修（大位移/拖动主路径；
+            #    搜索半径 14 < 半个交点间距，且大位移结果再用帧间纹理模板复核）
+            if chosen is None and cur is not None and pred is not None:
+                if phase is not None:
+                    if tpl:
+                        t_score = self._VERIFY_SCORE_MIN if pred_mag > 25.0 else TEMPLATE_SCORE_MIN
+                        lat, p_info = refine_lattice_template(
+                            gray, v, pred, tpl, search_ref=self._PHASE_SEARCH_REF,
+                            score_min=t_score, max_disp=self._PHASE_MAX_DISP)
+                        if lat is not None:
+                            chosen, info, method = lat, p_info, "template"
+                    if chosen is None and builtin:
+                        lat, p_info = refine_lattice_template(
+                            gray, v, pred, builtin, search_ref=self._PHASE_SEARCH_REF,
+                            score_min=0.32, spread_ref=10.0, max_disp=self._PHASE_MAX_DISP,
+                            mask=True, method="anchor+phase")
+                        if lat is not None:
+                            chosen, info, method = lat, p_info, "anchor+phase"
+                elif miss_disp == (0.0, 0.0) and tpl:
+                    # 相位响应低/不可用：只做近静止小位移模板匹配（搜索上限 25）
+                    lat, t_info = refine_lattice_template(
+                        gray, v, cur, tpl, search_ref=TEMPLATE_SEARCH_REF,
+                        max_disp=self._TEMPLATE_MAX_DISP)
+                    if lat is not None:
+                        chosen, info, method = lat, t_info, "template"
 
-            # 2) 帧间模板失败：内置白色角标模板以当前格点为中心重捕获（掉帧/快速拖动）
-            if chosen is None and cur is not None and builtin:
+            # 2) 帧间模板/相位失败：内置白色角标模板以预测位置为中心重捕获
+            if chosen is None and cur is not None and builtin and pred is not None:
                 r_lat, r_info = refine_lattice_template(
-                    gray, v, cur, builtin, search_ref=self._RECAPTURE_SEARCH_REF,
-                    score_min=0.32, spread_ref=10.0, max_disp=26.0,
+                    gray, v, pred, builtin, search_ref=self._RECAPTURE_SEARCH_REF,
+                    score_min=0.32, spread_ref=10.0, max_disp=self._RECAPTURE_MAX_DISP,
                     mask=True, method="anchor-recapture")
                 if r_lat is not None:
                     chosen, info, method = r_lat, r_info, "anchor-recapture"
 
-            # 3) 仍失败：相位相关粗估整帧平移，预测后窄范围再匹配
-            if chosen is None and cur is not None and prev_small is not None \
-                    and small is not None and prev_small.shape == small.shape:
-                try:
-                    (dx, dy), resp = cv2.phaseCorrelate(prev_small, small)
-                except Exception:
-                    dx = dy = 0.0
-                    resp = 0.0
-                if resp >= 0.12 and abs(dx) < 260 and abs(dy) < 260:
-                    H, W = gray.shape[:2]
-                    dxr = (dx / 0.5) * REF_W / max(1, W)
-                    dyr = (dy / 0.5) * REF_H / max(1, H)
-                    pred = [[(x + dxr, y + dyr) for x, y in row] for row in cur]
-                    if tpl:
-                        lat, p_info = refine_lattice_template(
-                            gray, v, pred, tpl, search_ref=18.0, max_disp=28.0)
-                        if lat is not None:
-                            chosen, info, method = lat, p_info, "template+phase"
-                    if chosen is None and builtin:
-                        lat, p_info = refine_lattice_template(
-                            gray, v, pred, builtin, search_ref=16.0, score_min=0.32,
-                            spread_ref=10.0, max_disp=26.0, mask=True,
-                            method="anchor+phase")
-                        if lat is not None:
-                            chosen, info, method = lat, p_info, "anchor+phase"
+            # 大位移的相位/角标引导结果：用上一帧纹理模板复核（防角标周期性/相位混叠跳到相邻格）
+            if chosen is not None and cur is not None and tpl \
+                    and method in ("anchor+phase", "anchor-recapture"):
+                ddx, ddy = self._lattice_disp(chosen, cur)
+                if float(np.hypot(ddx, ddy)) > 25.0:
+                    v_lat, _v_info = refine_lattice_template(
+                        gray, v, chosen, tpl, search_ref=8.0,
+                        score_min=self._VERIFY_SCORE_MIN, spread_ref=10.0,
+                        max_disp=20.0, method="verify")
+                    if v_lat is None:
+                        chosen = None
+                        info = {"reason": "verify_failed", "method": method}
 
-            # 4) 无内置模板数据时的降级路径（单元测试合成场景 / 模板数据缺失）
+            # 3) 无内置模板数据时的降级路径（单元测试合成场景 / 模板数据缺失）
             if chosen is None and not builtin:
                 if cur is None:
                     lat, _c_info = refine_lattice(
@@ -716,13 +796,45 @@ class GridTrackState:
                         info = {"method": "white", "reason": ""}
                         method = "white"
 
+            # 低频绝对纠漂：镜头静止（上一帧观测位移很小）时每 ~0.8s 用内置白色角标模板
+            # 在当前格点 ±22px 匹配 6 个交点、重拟合单应并校验；偏差 >1.2px 才修正
+            if chosen is not None and cur is not None and builtin \
+                    and tick % self._DRIFT_PERIOD == self._DRIFT_OFFSET \
+                    and prev_move <= self._DRIFT_STATIC_EPS:
+                d_lat, d_info = refine_lattice_template(
+                    gray, v, chosen, builtin, search_ref=self._DRIFT_SEARCH_REF,
+                    score_min=0.32, spread_ref=10.0, max_disp=self._DRIFT_MAX_DISP,
+                    mask=True, method="drift-anchor")
+                if d_lat is not None and self._lattice_mean_diff(d_lat, chosen) > self._DRIFT_CORRECT_EPS:
+                    chosen, info, method = d_lat, d_info, "drift-anchor"
+
             self._prev_small[v] = small
             if chosen is None:
+                # 保持上次可信格点/模板不动；累计相位预测残差供下一次重捕获追赶
+                if cur is not None:
+                    self._miss_disp[v] = (pred_dx, pred_dy)
+                else:
+                    self._miss_disp[v] = (0.0, 0.0)
+                self._miss[v] += 1
+                self._last_move[v] = 999.0
+                if self._miss[v] >= self._FAIL_HIDE_TICKS and not self._lost[v]:
+                    self._lost[v] = True
+                    self._ver[v] += 1  # 通知界面隐藏格子蒙版
+                if self._miss[v] >= self._FAIL_HIDE_TICKS:
+                    info = dict(info or {})
+                    info["lost"] = True
                 return None, info
             norm = [[[float(x), float(y)] for x, y in row] for row in chosen]
+            moved_now = self._lattice_mean_diff(norm, cur) if cur is not None else 0.0
+            self._miss[v] = 0
+            self._miss_disp[v] = (0.0, 0.0)
+            if self._lost[v]:
+                self._lost[v] = False
+                self._ver[v] += 1  # 通知界面恢复显示格子蒙版
             self._store_locked(v, norm)
+            self._last_move[v] = moved_now
             # 刷新帧间模板：帧间跟踪只更新高分交点（低分可能是角色/特效遮挡，保留旧模板）；
-            # 锚点/捕获定位确定后用当前帧重新裁一套干净模板。
+            # 锚点/捕获/纠漂定位确定后用当前帧重新裁一套干净模板。
             scores = info.get("scores") if isinstance(info, dict) else None
             if method in ("template", "template+phase") and tpl and isinstance(scores, dict):
                 fresh = extract_junction_templates(gray, norm)
@@ -732,7 +844,7 @@ class GridTrackState:
                         new_tpl[key] = tpl_img
                 self._tpl[v] = new_tpl or None
             elif method in ("anchor", "anchor-reset", "anchor-recapture",
-                            "anchor+phase", "capture", "white"):
+                            "anchor+phase", "drift-anchor", "capture", "white"):
                 self._tpl[v] = extract_junction_templates(gray, norm) or None
             return [[(float(x), float(y)) for x, y in row] for row in norm], info
 
@@ -745,6 +857,10 @@ class GridTrackState:
                 self._tpl[v] = None
                 self._prev_small[v] = None
                 self._tick[v] = 0
+                self._miss[v] = 0
+                self._miss_disp[v] = (0.0, 0.0)
+                self._last_move[v] = 999.0
+                self._lost[v] = False
                 self._ver[v] += 1
 
 

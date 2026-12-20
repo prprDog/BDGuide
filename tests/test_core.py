@@ -600,22 +600,75 @@ class TestImmersion(unittest.TestCase):
         self.assertEqual(st.active_page, "")
 
     def test_role_scroll_offset_tracking(self):
-        """滚动实时跟踪：锚点位移估计 dy、RoleScanState 偏移平移/隐藏旧框/新扫描重置。"""
+        """滚动实时跟踪：相位相关+条带匹配位移估计、异常守卫状态机、RoleScanState 平移/隐藏。"""
+        import cv2
+        import numpy as np
         from bd2guide import role_filter as rf
-        rows_a = [(265.0, 283.0), (480.0, 498.0), (694.0, 712.0), (908.0, 926.0)]
-        rows_b = [(r[0] - 28.0, r[1] - 28.0) for r in rows_a]
-        # 相邻帧小位移（滚动跟随按帧增量估计）
-        self.assertAlmostEqual(rf.estimate_scroll_dy(rows_a, rows_b), -28.0, delta=0.8)
-        # 部分行滚出画面（4 行 → 3 行）仍准确
-        rows_c = [(302.0, 320.0), (517.0, 535.0), (731.0, 749.0)]
-        self.assertAlmostEqual(rf.estimate_scroll_dy(rows_a, rows_c), 37.0, delta=0.8)
-        # 无锚点/完全无重叠 → None
-        self.assertIsNone(rf.estimate_scroll_dy([], rows_c))
-        self.assertIsNone(rf.estimate_scroll_dy([(100.0, 118.0)], [(500.0, 518.0)]))
-        # 竖列头像锚点 (cy, top, bot) 同样适用
-        pa = [(300.0, 274.0, 326.0), (407.0, 381.0, 433.0)]
-        ca = [(355.0, 329.0, 381.0), (462.0, 436.0, 488.0)]
-        self.assertAlmostEqual(rf.estimate_scroll_dy(pa, ca), 55.0, delta=0.8)
+        # 合成整屏纹理（1920x1080 参考 1:1）：上下裁剪模拟滚动不同位移
+        H, W = 1080, 1920
+        rng = np.random.default_rng(3)
+        canvas = cv2.GaussianBlur(rng.integers(0, 255, (H + 320, W), dtype=np.uint8), (0, 0), 2.2)
+
+        def frame_at(off: int):
+            return cv2.cvtColor(np.ascontiguousarray(canvas[off:off + H]), cv2.COLOR_GRAY2BGR)
+
+        f0 = frame_at(160)
+        s0 = rf.grid_frame_sig(f0)
+        # 静止帧：位移≈0（<0.3 不累计），不因 OpenCV phaseCorrelate 0.5px 偏置漂移
+        est0 = rf.estimate_scroll_shift(s0[0], s0[0])
+        self.assertIsNotNone(est0)
+        self.assertLess(abs(est0["dy"]), 0.3)
+        self.assertTrue(rf.sig_close(s0, rf.grid_frame_sig(frame_at(160)), tol=0.01))
+        # 内容向下滚 37px（裁剪起点提前 37px）：dy ≈ +37
+        f_down = frame_at(123)
+        s_down = rf.grid_frame_sig(f_down)
+        est_down = rf.estimate_scroll_shift(s0[0], s_down[0])
+        self.assertIsNotNone(est_down)
+        self.assertAlmostEqual(est_down["dy"], 37.0, delta=1.0)
+        # 双路（相位/条带模板）一致（差 <=4px）
+        self.assertLessEqual(abs(est_down["dy_phase"] - est_down["dy_match"]), 4.0)
+        # 内容向上滚 28px：dy ≈ -28；连续滚动累计正确
+        s_up1 = rf.grid_frame_sig(frame_at(188))
+        s_up2 = rf.grid_frame_sig(frame_at(216))
+        est_up1 = rf.estimate_scroll_shift(s0[0], s_up1[0])
+        self.assertIsNotNone(est_up1)
+        self.assertAlmostEqual(est_up1["dy"], -28.0, delta=1.0)
+        tr = rf.RoleScrollTracker()
+        tr.reset(s0)
+        st, dy, step = tr.update(s_up1)
+        self.assertEqual(st, "ok")
+        self.assertAlmostEqual(step, -28.0, delta=1.0)
+        self.assertAlmostEqual(dy, -28.0, delta=1.0)
+        st, dy, step = tr.update(s_up2)
+        self.assertEqual(st, "ok")
+        self.assertAlmostEqual(step, -28.0, delta=1.0)
+        self.assertAlmostEqual(dy, -56.0, delta=1.5)
+        # 水平大幅位移（非纯垂直滚动）→ 不可信
+        shifted_x = np.roll(f0, 25, axis=1)
+        self.assertIsNone(rf.estimate_scroll_shift(s0[0], rf.grid_frame_sig(shifted_x)[0]))
+        # 异常守卫：单帧异常 hold 不更新基线；连续异常达阈值 → lost
+        tr2 = rf.RoleScrollTracker()
+        tr2.reset(s0)
+        for _ in range(int(rf.GRID_SCROLL["lost_ticks"]) - 1):
+            st, dy, step = tr2.update((None, s0[1]))
+            self.assertEqual((st, dy, step), ("hold", None, None))
+            self.assertFalse(tr2.lost)
+        st, dy, step = tr2.update((None, s0[1]))
+        self.assertEqual(st, "lost")
+        self.assertTrue(tr2.lost)
+        # 画面内容突变（完全不同页，缩略差异大）且位移不可信 → 立即 lost
+        other = np.full((H, W), 225, dtype=np.uint8)
+        other[200:700, 300:1500] = 30
+        s_other = rf.grid_frame_sig(cv2.cvtColor(other, cv2.COLOR_GRAY2BGR))
+        self.assertGreater(rf.frame_diff(s0, s_other), float(rf.GRID_SCROLL["thumb_change"]))
+        tr3 = rf.RoleScrollTracker()
+        tr3.reset(s0)
+        st, dy, step = tr3.update(s_other)
+        self.assertEqual(st, "lost")
+        self.assertTrue(tr3.lost)
+        # 滚动帧与实际扫描帧不再视为同一画面（OCR 提交校验）
+        self.assertFalse(rf.grid_sig_close(s0, s_down, tol=9.0, max_dy=1.5))
+        self.assertTrue(rf.grid_sig_close(s0, s0, tol=9.0, max_dy=1.5))
 
         # 状态：偏移平移 bbox；<0.4 不递增 version；lost 隐藏旧卡片直到新扫描提交
         st = rf.RoleScanState()
@@ -1159,17 +1212,17 @@ class TestTracker(unittest.TestCase):
                 self.assertAlmostEqual(lat_a[m][k][1], lat_b[m][k][1], delta=0.3)
 
     def test_template_tracker_corrects_wrong_prior(self):
-        """先验被设到错误位置（偏 30px）时，模板匹配仍能锁定真实角标并纠正回来（不锁定偏移）。"""
+        """先验偏 12px 内时，相位预测 + 窄范围模板匹配仍能锁定真实角标纠正回来。"""
         from bd2guide import immersion as imm
         canvas, off = self._make_grid_scene()
         base = imm.default_lattice("2d")
         gt = imm.GridTrackState(builtin_templates={})
         lat0, info0 = gt.track(self._scene_frame(canvas, off, (0, 0)), "2d")
         self.assertIsNotNone(lat0, info0)
-        # 人为把跟踪状态改成偏 (+28, +16) 的错误先验（模板仍来自正确画面）
-        wrong = [[(x + 28.0, y + 16.0) for x, y in row] for row in lat0]
+        # 人为把跟踪状态改成偏 (+10, +7) 的错误先验（模板仍来自正确画面）
+        wrong = [[(x + 10.0, y + 7.0) for x, y in row] for row in lat0]
         gt.set_refined("2d", wrong)
-        self.assertAlmostEqual(gt.lattice("2d")[1][1][0], base[1][1][0] + 28.0, delta=1.5)
+        self.assertAlmostEqual(gt.lattice("2d")[1][1][0], base[1][1][0] + 10.0, delta=1.5)
         # 下一帧真实位移 (8, -6)：应输出真实位置（default + (8,-6)），而不是错误先验附近
         lat, info = gt.track(self._scene_frame(canvas, off, (8, -6)), "2d")
         self.assertIsNotNone(lat, info)
@@ -1189,6 +1242,56 @@ class TestTracker(unittest.TestCase):
         self.assertIn(info.get("method"), ("template", "template+phase"))
         self.assertAlmostEqual(lat[1][1][0], base[1][1][0] + 65.0, delta=2.5)
         self.assertAlmostEqual(lat[1][1][1], base[1][1][1] - 40.0, delta=2.5)
+
+    def test_template_tracker_no_neighbor_snap(self):
+        """画面平移约一个格距-30px：不得误锁相邻交点（旧搜索半径 40px 会整行错位）。"""
+        from bd2guide import immersion as imm
+        canvas, off = self._make_grid_scene()
+        base = imm.default_lattice("2d")
+        gt = imm.GridTrackState(builtin_templates={})
+        lat0, info0 = gt.track(self._scene_frame(canvas, off, (0, 0)), "2d")
+        self.assertIsNotNone(lat0, info0)
+        pitch = float(imm.GRID_2D["dy"])
+        # 向下平移一个格距 - 30px：真实角标超出 25px 搜索半径，相邻角标落在 -30px 旧搜索圈内
+        dy = pitch - 30.0
+        lat, info = gt.track(self._scene_frame(canvas, off, (0.0, dy)), "2d")
+        self.assertIsNotNone(lat, info)
+        self.assertAlmostEqual(lat[1][1][1], base[1][1][1] + dy, delta=2.5)
+        # 之后连续小位移跟踪保持正确，不会沿错误行继续
+        lat2, info2 = gt.track(self._scene_frame(canvas, off, (0.0, dy + 5.0)), "2d")
+        self.assertIsNotNone(lat2, info2)
+        self.assertAlmostEqual(lat2[1][1][1], base[1][1][1] + dy + 5.0, delta=2.5)
+
+    def test_grid_tracker_lost_hides_and_recovers(self):
+        """连续跟踪失败达到阈值：tracking_ok=False（界面隐藏格子蒙版）；重新锁定后恢复。"""
+        import numpy as np
+        from bd2guide import immersion as imm
+        canvas, off = self._make_grid_scene()
+        gt = imm.GridTrackState(builtin_templates={})
+        frame = self._scene_frame(canvas, off, (0, 0))
+        lat, info = gt.track(frame, "2d")
+        self.assertIsNotNone(lat, info)
+        self.assertTrue(gt.tracking_ok("2d"))
+        # 空白帧（无角标）：前几帧仅保持，不隐藏；达到连续失败阈值后隐藏
+        blank = np.full_like(frame, 40)
+        for _ in range(gt._FAIL_HIDE_TICKS - 1):
+            out, _info = gt.track(blank, "2d")
+            self.assertIsNone(out)
+            self.assertTrue(gt.tracking_ok("2d"))
+        out, info = gt.track(blank, "2d")
+        self.assertIsNone(out)
+        self.assertFalse(gt.tracking_ok("2d"))
+        self.assertTrue((info or {}).get("lost"))
+        # 重新出现清晰角标帧：恢复锁定并通知界面重新显示
+        v_lost = gt.version("2d")
+        lat2, info2 = gt.track(frame, "2d")
+        self.assertIsNotNone(lat2, info2)
+        self.assertTrue(gt.tracking_ok("2d"))
+        self.assertGreater(gt.version("2d"), v_lost)
+        self.assertAlmostEqual(lat2[1][1][0], imm.default_lattice("2d")[1][1][0], delta=1.5)
+        self.assertAlmostEqual(lat2[1][1][1], imm.default_lattice("2d")[1][1][1], delta=1.5)
+        # 视角独立：2d 正常不影响 3d 的默认状态
+        self.assertTrue(gt.tracking_ok("3d"))
 
     def test_lattice_plausible_geometry(self):
         from bd2guide import immersion as imm

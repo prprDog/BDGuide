@@ -22,5 +22,8 @@
 | `imm_plan_2d.png`、`imm_stage2_2d.png` | 2D 俯视网格规划画面（2D 标定与视角判别样本） | 1837×1037 |
 | `imm_preview_*.png` | `tools/imm_preview.py` 生成的沉浸蒙版叠加预览 | 1837×1037 |
 | `imm_live_full*.png` | 沉浸模式实机全屏截图（含点击穿透切 2D 视角） | 2560×1440 |
+| `imm2d_game0.png`、`imm2d_game_now.png` | 2D 默认机位 / 拖动后（+26px）纯净游戏帧（内置模板生成与锚点验证） | 1837×1037 |
+| `drag3_0..2.png`、`drag_plan0..5*.png` | 3D 默认机位 / 鼠标拖动后 / 2D 拖动前后样本（跟踪算法验证） | 1837×1037 |
+| `drag2_*.png`、`live3_*`、`live4_*` | 拖动跟踪实机复测（沉浸蒙版叠加截屏，含 3D/2D 拖动帧序列） | 1837×1037 / 2560×1440 |
 
 离线验证：`python tools/offline_test.py`

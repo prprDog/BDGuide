@@ -162,6 +162,57 @@ class RefreshThread(QThread):
             self.failed.emit(str(exc))
 
 
+class CornerTrackThread(QThread):
+    """沉浸模式快速角标跟踪线程（约 15fps）：镜头被拖动时让格子蒙版实时跟随。
+
+    纯外部：截取游戏窗口画面 → 调用共享 immersion.GRID_TRACK.track()：
+    用上一帧的 6 个内部十字角标图案模板在本帧匹配 + 单应拟合；失败时依次用内置白色
+    角标模板重捕获、相位相关粗估平移、默认机位锚点（镜头复位/重进关）兜底。
+    界面每 16ms tick 读取并刷新蒙版。
+    """
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._stop = threading.Event()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _sleep(self, sec: float) -> None:
+        end = time.time() + sec
+        while not self._stop.is_set():
+            left = end - time.time()
+            if left <= 0:
+                break
+            time.sleep(min(0.01, left))
+
+    def run(self) -> None:  # noqa: D401
+        try:
+            W.set_dpi_aware()
+            while not self._stop.is_set():
+                gt = imm_core.GRID_TRACK
+                if not gt.fast_active:
+                    self._sleep(0.04)
+                    continue
+                view = gt.current_view if gt.current_view in ("2d", "3d") else "3d"
+                info = W.find_game_window()
+                if info is None or info.minimized:
+                    self._sleep(0.08)
+                    continue
+                img = W.capture_client(info.hwnd)
+                if img is None:
+                    self._sleep(0.05)
+                    continue
+                frame = cv2.cvtColor(np.ascontiguousarray(np.asarray(img)), cv2.COLOR_RGB2BGR)
+                try:
+                    gt.track(frame, view)
+                except Exception:
+                    pass
+                self._sleep(0.004)
+        except Exception as exc:  # noqa: BLE001
+            print("CornerTrackThread stopped with error:", exc)
+
+
 # --------------------------------------------------------------------------- #
 # 主窗口
 # --------------------------------------------------------------------------- #
@@ -191,6 +242,7 @@ class GuideWindow(QWidget):
         self._refresh_error = ""
         self._refresh_thread: Optional[RefreshThread] = None
         self._tracker_thread: Optional[TrackerThread] = None
+        self._corner_thread: Optional[CornerTrackThread] = None
         self._first_dock = True
         # ---- 角色 / 服装攻略 ----
         self.dex: Optional[roledex.RoleDex] = None
@@ -236,6 +288,10 @@ class GuideWindow(QWidget):
         self._tracker_thread = TrackerThread(self)
         self._tracker_thread.state_changed.connect(self._on_tracker_state)
         self._tracker_thread.start()
+
+        # 后台：沉浸模式快速角标跟踪线程（拖动镜头时让格子蒙版实时跟随）
+        self._corner_thread = CornerTrackThread(self)
+        self._corner_thread.start()
 
         # 后台：启动时检查攻略更新（同时增量检查角色图鉴）
         self._start_refresh(full=False)
@@ -1723,6 +1779,7 @@ class GuideWindow(QWidget):
         if not self.immersion:
             return
         self.immersion = False
+        imm_core.GRID_TRACK.fast_active = False
         self.imm_btn.setChecked(False)
         if self.overlay is not None:
             self.overlay.hide()
@@ -1737,7 +1794,9 @@ class GuideWindow(QWidget):
             return
         if self.overlay is None or self.exit_bar is None:
             return
+        gt = imm_core.GRID_TRACK
         if info is None or info.minimized:
+            gt.fast_active = False
             if self.overlay.isVisible():
                 self.overlay.hide()
             # 找不到游戏 / 游戏最小化：退出按钮固定到屏幕右上角，保证随时可退出
@@ -1759,9 +1818,13 @@ class GuideWindow(QWidget):
         # 立即清空并隐藏蒙版层，不再等状态平滑的 2.5s 宽限期
         self._refresh_imm_payload()
         if self._imm_payload is None:
+            gt.fast_active = False
             if self.overlay.isVisible():
                 self.overlay.hide()
         else:
+            # 激活快速角标跟踪线程（拖动镜头时实时跟随格子）；线程按 payload 的视角工作
+            gt.current_view = self._imm_payload.get("view") or "3d"
+            gt.fast_active = True
             if not self.overlay.isVisible():
                 self.overlay.show()
             # 把蒙版层插在游戏窗口正上方的 z-order 位置（不用 always-on-top）：
@@ -1839,16 +1902,25 @@ class GuideWindow(QWidget):
             guide.version if guide is not None else "",
             self._imm_icon_serial,
         )
-        lat = st.battle_lattice if st.phase == "planning" else None
-        sig = self._lattice_sig(lat)
+        view = st.battle_view if st.battle_view in ("2d", "3d") else "3d"
+        gt = imm_core.GRID_TRACK
+        if st.phase == "planning" and st.turn_live:
+            # 格子位置来自共享跟踪状态：识别线程精修 / 快速角标跟踪线程随拖动实时更新
+            lat = gt.lattice(view)
+            sig = (gt.version(view), self._lattice_sig(lat))
+        else:
+            lat = None
+            sig = None
         if key != self._imm_payload_key:
             self._imm_payload_key = key
             self._imm_payload = self._build_imm_payload()
             self._imm_lattice_sig = sig
+            if self._imm_payload is not None:
+                self._imm_payload["lattice"] = lat
             if self.overlay is not None:
                 self.overlay.set_payload(self._imm_payload)
             return
-        # 同一回合内格子跟踪平滑更新（EMA 每帧可能有细微变化）→ 轻量刷新蒙版里的格点表
+        # 同一回合内格子跟踪持续更新（拖动画面/慢通道精修）→ 轻量刷新蒙版里的格点表
         if self._imm_payload is not None and sig != self._imm_lattice_sig:
             self._imm_lattice_sig = sig
             self._imm_payload["lattice"] = lat
@@ -1904,7 +1976,7 @@ class GuideWindow(QWidget):
             "view": view,
             "cells": cells,
             "order": order_items,
-            "lattice": st.battle_lattice,  # 实时精修/跟踪的格点表；None 时蒙版用内置标定
+            "lattice": None,  # 稍后由 _refresh_imm_payload 填入 GRID_TRACK 的当前格点表
             "grid_ready": True,
             "notice": "",
         }
@@ -2014,6 +2086,9 @@ class GuideWindow(QWidget):
         if self._tracker_thread is not None:
             self._tracker_thread.stop()
             self._tracker_thread.wait(2000)
+        if self._corner_thread is not None:
+            self._corner_thread.stop()
+            self._corner_thread.wait(1500)
         if self._refresh_thread is not None and self._refresh_thread.isRunning():
             self._refresh_thread.wait(800)
         if self._icon_thread is not None and self._icon_thread.isRunning():

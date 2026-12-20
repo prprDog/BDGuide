@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-from ..immersion import detect_battle_view, refine_lattice
+from ..immersion import GRID_TRACK, detect_battle_view
 from ..roledex import parse_costume_title
 from .ocr import RecOCR
 
@@ -53,8 +53,6 @@ class RawDetection:
     costume_level: Optional[int] = None
     # 战斗规划画面视角："2d"（俯视网格）或 "3d"（透视场景）
     battle_view: str = ""
-    # 规划画面实时精修/跟踪得到的格子角点（4×5 参考坐标，lattice[m][k]）；None 表示本帧未检出
-    lattice: Optional[list] = None
     texts: dict[str, str] = field(default_factory=dict)
 
     @property
@@ -159,11 +157,10 @@ class Detector:
             if turn is not None:
                 det.turn = turn
                 # 仅规划画面需要区分 2D/3D 视角（沉浸模式站位蒙版用）
-                det.battle_view = detect_battle_view(frame_bgr)
-                # 以标定的格点为初始位置，实时找地面白色角标做单应精修（格子蒙版跟踪对齐）
-                lat, _info = refine_lattice(frame_bgr, det.battle_view)
-                if lat is not None:
-                    det.lattice = lat
+                view = detect_battle_view(frame_bgr)
+                det.battle_view = view
+                # 格子位置共享跟踪：帧间模板跟踪（与沉浸模式快速角标跟踪线程共用状态）
+                GRID_TRACK.track(frame_bgr, view)
                 return det
 
         # 2) 关卡列表 / 选关弹窗：左上标题

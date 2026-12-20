@@ -604,27 +604,171 @@ class TestTracker(unittest.TestCase):
         self.assertEqual(st.battle_view, "3d")
         self.assertTrue(st.turn_live)
 
-    def test_lattice_ema_smoothing(self):
+    def test_grid_track_state(self):
         from bd2guide import immersion as imm
-        tr = Tracker()
-        base = [[[float(x), float(y)] for (x, y) in row] for row in imm.default_lattice("3d")]
-        shifted = [[[x + 4.0, y - 2.0] for x, y in row] for row in base]
-        t = 12000.0
-        # 首帧直接接受精修结果
-        st = tr.update(RawDetection(turn=1, battle_view="3d", lattice=base), now=t)
-        self.assertIsNotNone(st.battle_lattice)
-        self.assertAlmostEqual(st.battle_lattice[0][0][0], base[0][0][0], places=3)
-        # 第二帧向新观测平滑（EMA 0.55/0.45）
-        st = tr.update(RawDetection(turn=1, battle_view="3d", lattice=shifted), now=t + 0.4)
-        self.assertAlmostEqual(st.battle_lattice[0][0][0], base[0][0][0] + 4.0 * 0.45, places=3)
-        self.assertAlmostEqual(st.battle_lattice[0][0][1], base[0][0][1] - 2.0 * 0.45, places=3)
-        # 某一帧没检出角标（lattice=None）→ 沿用该视角上次结果
-        st = tr.update(RawDetection(turn=1, battle_view="3d"), now=t + 0.8)
-        self.assertAlmostEqual(st.battle_lattice[0][0][0], base[0][0][0] + 4.0 * 0.45, places=3)
-        # 切到未学习过的 2D 视角且本帧没角标 → None（使用内置标定）
-        st = tr.update(RawDetection(turn=1, battle_view="2d"), now=t + 1.2)
-        self.assertEqual(st.battle_view, "2d")
-        self.assertIsNone(st.battle_lattice)
+        gt = imm.GridTrackState()
+        self.assertIsNone(gt.lattice("3d"))
+        self.assertFalse(gt.is_custom("3d"))
+        self.assertEqual(gt.prior("3d"), imm.default_lattice("3d"))
+        v0 = gt.version("3d")
+        lat = imm.default_lattice("3d")
+        shifted = [[(x + 3.0, y - 2.0) for x, y in row] for row in lat]
+        gt.set_refined("3d", shifted)
+        self.assertTrue(gt.is_custom("3d"))
+        self.assertEqual(gt.version("3d"), v0 + 1)
+        cur = gt.lattice("3d")
+        self.assertAlmostEqual(cur[0][0][0], lat[0][0][0] + 3.0, places=3)
+        # 返回拷贝，外部修改不影响内部状态
+        cur[0][0] = (0.0, 0.0)
+        self.assertAlmostEqual(gt.lattice("3d")[0][0][0], lat[0][0][0] + 3.0, places=3)
+        # 亚阈值抖动：先验总是更新到最新观测，但不递增 version（避免镜头静止时每帧重绘蒙版）
+        tiny = [[(x + 0.05, y - 0.03) for x, y in row] for row in shifted]
+        gt.set_refined("3d", tiny)
+        self.assertEqual(gt.version("3d"), v0 + 1)
+        self.assertAlmostEqual(gt.lattice("3d")[0][0][0], lat[0][0][0] + 3.05, places=3)
+        # 超过阈值（相对上次通知界面的位置）→ 递增 version，界面刷新蒙版
+        moved = [[(x + 1.2, y) for x, y in row] for row in shifted]
+        gt.set_refined("3d", moved)
+        self.assertEqual(gt.version("3d"), v0 + 2)
+        self.assertAlmostEqual(gt.lattice("3d")[0][0][0], lat[0][0][0] + 4.2, places=3)
+        # 2D 与 3D 视角独立
+        self.assertFalse(gt.is_custom("2d"))
+        gt.clear("3d")
+        self.assertFalse(gt.is_custom("3d"))
+        self.assertGreater(gt.version("3d"), v0 + 2)
+
+    def test_refine_tracking_large_shift(self):
+        """拖动镜头后格子整体移动超过初始修正阈值：默认先验拒绝，跟踪模式（放宽 max_disp）接受。"""
+        import numpy as np
+        from bd2guide import immersion as imm
+        h, w = 1080, 1920
+        frame = np.zeros((h, w, 3), dtype=np.uint8)
+        lat0 = imm.default_lattice("2d")
+        dx, dy = 12.0, -9.0
+        for m in range(4):
+            for k in range(5):
+                px = int(round(lat0[m][k][0] + dx))
+                py = int(round(lat0[m][k][1] + dy))
+                frame[max(0, py - 1):py + 2, max(0, px - 1):px + 2] = 255
+        # 先验为默认标定且 max_disp=6.5：偏移 ~15px → 拒绝（不会把默认机位误当拖动）
+        lat1, _ = imm.refine_lattice(frame, "2d", prior=lat0, search_r=15.0, max_disp=6.5)
+        self.assertIsNone(lat1)
+        # 先验是上一帧跟踪结果时放宽搜索半径与 max_disp：跟踪成功并还原平移
+        lat2, info2 = imm.refine_lattice(frame, "2d", prior=lat0, search_r=20.0, max_disp=40.0)
+        self.assertIsNotNone(lat2, info2)
+        self.assertAlmostEqual(lat2[0][0][0], lat0[0][0][0] + dx, delta=1.5)
+        self.assertAlmostEqual(lat2[0][0][1], lat0[0][0][1] + dy, delta=1.5)
+
+    # ---- 帧间模板跟踪（合成平移帧序列）----
+
+    @staticmethod
+    def _make_grid_scene():
+        """生成 1920×1080 参考尺度的大画布场景：暗纹理背景 + 6 个内部交点的白色 L 形角标。"""
+        import numpy as np
+        from bd2guide import immersion as imm
+        h, w = 1300, 2200
+        rng = np.random.default_rng(7)
+        canvas = rng.integers(20, 105, (h, w, 3), dtype=np.uint8)
+        canvas = np.ascontiguousarray(canvas)
+        cx_off, cy_off = 150.0, 100.0
+        lat = imm.default_lattice("2d")
+        white = (245, 245, 245)
+        for k, m in imm._INNER_JUNCTIONS:
+            cx = int(round(lat[m][k][0] + cx_off))
+            cy = int(round(lat[m][k][1] + cy_off))
+            # 交点周围 4 个对称的 L 形白色角标（离中心 gap=4，长 9，粗 2）
+            for sx_, sy_ in ((-1, -1), (1, -1), (-1, 1), (1, 1)):
+                x_v = cx + sx_ * 12
+                y_v = cy + sy_ * 12
+                xl0, xl1 = (cx - 13, cx - 4) if sx_ < 0 else (cx + 4, cx + 13)
+                yl0, yl1 = (cy - 13, cy - 4) if sy_ < 0 else (cy + 4, cy + 13)
+                canvas[y_v:y_v + 2, xl0:xl1] = white
+                canvas[yl0:yl1, x_v:x_v + 2] = white
+        return canvas, (cx_off, cy_off)
+
+    @staticmethod
+    def _scene_frame(canvas, off, offset):
+        """从画布裁出一帧：帧内格子位置 = 内置标定 + offset（参考坐标，sx=sy=1）。"""
+        import numpy as np
+        from bd2guide import immersion as imm
+        H, W = int(imm.REF_H), int(imm.REF_W)
+        x0 = int(round(off[0] - offset[0]))
+        y0 = int(round(off[1] - offset[1]))
+        return np.ascontiguousarray(canvas[y0:y0 + H, x0:x0 + W])
+
+    def test_template_tracker_follows_frame_shifts(self):
+        """拖动镜头造成画面平移：模板跟踪逐帧跟随，格点位置误差 < 1.5px。"""
+        from bd2guide import immersion as imm
+        canvas, off = self._make_grid_scene()
+        base = imm.default_lattice("2d")
+        gt = imm.GridTrackState(builtin_templates={})  # 合成场景：禁用真实内置模板，走白色质心降级捕获
+        # 首帧：内置标定初始捕获（白色角标质心）
+        f0 = self._scene_frame(canvas, off, (0, 0))
+        lat, info = gt.track(f0, "2d")
+        self.assertIsNotNone(lat, info)
+        self.assertAlmostEqual(lat[1][1][0], base[1][1][0], delta=1.5)
+        self.assertAlmostEqual(lat[1][1][1], base[1][1][1], delta=1.5)
+        # 连续平移（模拟拖动中的帧序列）：每帧位移 18px / 25px
+        for (dx, dy) in ((18, -11), (25, 8), (-14, 19), (-9, -16)):
+            fr = self._scene_frame(canvas, off, (dx, dy))
+            lat, info = gt.track(fr, "2d")
+            self.assertIsNotNone(lat, info)
+            self.assertEqual(info.get("method"), "template")
+            self.assertAlmostEqual(lat[1][1][0], base[1][1][0] + dx, delta=1.5)
+            self.assertAlmostEqual(lat[1][1][1], base[1][1][1] + dy, delta=1.5)
+            self.assertAlmostEqual(lat[3][4][0], base[3][4][0] + dx, delta=1.5)
+            self.assertAlmostEqual(lat[3][4][1], base[3][4][1] + dy, delta=1.5)
+        # 静止帧：格点保持不漂移
+        lat_a, _ = gt.track(self._scene_frame(canvas, off, (-9, -16)), "2d")
+        lat_b, _ = gt.track(self._scene_frame(canvas, off, (-9, -16)), "2d")
+        for m in range(4):
+            for k in range(5):
+                self.assertAlmostEqual(lat_a[m][k][0], lat_b[m][k][0], delta=0.3)
+                self.assertAlmostEqual(lat_a[m][k][1], lat_b[m][k][1], delta=0.3)
+
+    def test_template_tracker_corrects_wrong_prior(self):
+        """先验被设到错误位置（偏 30px）时，模板匹配仍能锁定真实角标并纠正回来（不锁定偏移）。"""
+        from bd2guide import immersion as imm
+        canvas, off = self._make_grid_scene()
+        base = imm.default_lattice("2d")
+        gt = imm.GridTrackState(builtin_templates={})
+        lat0, info0 = gt.track(self._scene_frame(canvas, off, (0, 0)), "2d")
+        self.assertIsNotNone(lat0, info0)
+        # 人为把跟踪状态改成偏 (+28, +16) 的错误先验（模板仍来自正确画面）
+        wrong = [[(x + 28.0, y + 16.0) for x, y in row] for row in lat0]
+        gt.set_refined("2d", wrong)
+        self.assertAlmostEqual(gt.lattice("2d")[1][1][0], base[1][1][0] + 28.0, delta=1.5)
+        # 下一帧真实位移 (8, -6)：应输出真实位置（default + (8,-6)），而不是错误先验附近
+        lat, info = gt.track(self._scene_frame(canvas, off, (8, -6)), "2d")
+        self.assertIsNotNone(lat, info)
+        self.assertAlmostEqual(lat[1][1][0], base[1][1][0] + 8.0, delta=2.0)
+        self.assertAlmostEqual(lat[1][1][1], base[1][1][1] - 6.0, delta=2.0)
+
+    def test_template_tracker_phase_fallback_for_big_jump(self):
+        """帧间位移超过模板搜索半径（65px）：相位相关粗估平移 + 模板匹配兜底恢复。"""
+        from bd2guide import immersion as imm
+        canvas, off = self._make_grid_scene()
+        base = imm.default_lattice("2d")
+        gt = imm.GridTrackState(builtin_templates={})
+        lat0, info0 = gt.track(self._scene_frame(canvas, off, (0, 0)), "2d")
+        self.assertIsNotNone(lat0, info0)
+        lat, info = gt.track(self._scene_frame(canvas, off, (65, -40)), "2d")
+        self.assertIsNotNone(lat, info)
+        self.assertIn(info.get("method"), ("template", "template+phase"))
+        self.assertAlmostEqual(lat[1][1][0], base[1][1][0] + 65.0, delta=2.5)
+        self.assertAlmostEqual(lat[1][1][1], base[1][1][1] - 40.0, delta=2.5)
+
+    def test_lattice_plausible_geometry(self):
+        from bd2guide import immersion as imm
+        lat = imm.default_lattice("2d")
+        self.assertTrue(imm._lattice_plausible(lat, lat))
+        # 某一格点被拉飞（行列顺序破坏）→ 不合理
+        bad = [[list(p) for p in row] for row in lat]
+        bad[2][2] = [bad[2][2][0] + 300.0, bad[2][2][1] - 250.0]
+        self.assertFalse(imm._lattice_plausible(bad, lat))
+        # 水平压扁（边长比越界）→ 不合理
+        squash = [[[x * 0.4, y] for x, y in row] for row in lat]
+        self.assertFalse(imm._lattice_plausible(squash, lat))
 
 
 if __name__ == "__main__":

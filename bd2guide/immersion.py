@@ -176,6 +176,8 @@ def cell_scale(view: str, row: int, col: int, *, lattice: Optional[list] = None)
 
 def _white_mask(frame_bgr, thr: int = 150, sat: int = 60):
     f = frame_bgr.astype(np.int16)
+    if f.ndim == 2:
+        return (f > thr).astype(np.float32)
     b, g, r = f[..., 0], f[..., 1], f[..., 2]
     mx = np.maximum(np.maximum(r, g), b)
     mn = np.minimum(np.minimum(r, g), b)
@@ -225,13 +227,20 @@ def observe_inner_junctions(frame_bgr, view: str, prior=None, search_r: float = 
     return out
 
 
-def refine_lattice(frame_bgr, view: str, prior=None, search_r: float = 15.0):
-    """根据初始格点位置，在当前截图里跟踪内部十字角标并拟合单应修正。
+def refine_lattice(frame_bgr, view: str, prior=None, search_r: float = 15.0,
+                   max_disp: float = 6.5, min_inliers: int = 5):
+    """根据先验格点位置，在当前截图里跟踪内部十字角标并拟合单应修正。
 
     返回 (refined_lattice_ref, info)：
       - 成功：refined_lattice 为 4×5 格点表（参考坐标），info 含 inliers/err/disp；
       - 失败或修正不可信：refined_lattice 为 None（调用方应继续使用上次/初始标定）。
-    约束：至少 4 个内点、重投影中位误差 ≤ 2.0px、与初始位置平均偏移 ≤ 8 参考像素。
+
+    参数：
+      - prior：先验格点表；None 时用内置标定（相机初始位置）
+      - search_r：在每个内部交点附近搜索白色角标像素的半径（参考坐标像素）
+      - max_disp：与先验的平均偏移上限；先验是内置初始标定时用 6.5（只做小修正），
+        先验是“上一帧跟踪结果”时放宽到 70~90（允许镜头被拖动后格子在画面里大幅移动）
+      - min_inliers：至少 5 个内部交点（6 个中）；只用 4 个点时单应矩阵必然零残差，不可信
     """
     if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
         return None, {"reason": "no_frame"}
@@ -241,7 +250,8 @@ def refine_lattice(frame_bgr, view: str, prior=None, search_r: float = 15.0):
         sx, sy = W / REF_W, H / REF_H
         lat0 = prior if prior is not None else default_lattice(view)
         obs_list = observe_inner_junctions(frame_bgr, view, lat0, search_r)
-        if len(obs_list) < 4:
+        need = max(4, int(min_inliers))
+        if len(obs_list) < need:
             return None, {"n": len(obs_list), "reason": "too_few"}
         canon = np.array([[float(k), float(m)] for k, m, _px, _py in obs_list], np.float32)
         obs = np.array([[px, py] for _k, _m, px, py in obs_list], np.float32)
@@ -251,7 +261,7 @@ def refine_lattice(frame_bgr, view: str, prior=None, search_r: float = 15.0):
             return None, {"n": len(obs_list), "reason": "homography_failed"}
         mask_flat = mask.ravel().astype(bool)
         inl = int(mask_flat.sum())
-        if inl < 4:
+        if inl < need:
             return None, {"n": len(obs_list), "inliers": inl, "reason": "few_inliers"}
         Hm2, _ = cv2.findHomography(canon[mask_flat], obs[mask_flat], 0)
         if Hm2 is not None:
@@ -272,12 +282,473 @@ def refine_lattice(frame_bgr, view: str, prior=None, search_r: float = 15.0):
         med_err = float(np.median(np.linalg.norm(proj - obs[mask_flat], axis=1)))
         info = {"n": len(obs_list), "inliers": inl,
                 "med_err_px": round(med_err, 2), "mean_disp_ref": round(disp, 2)}
-        if med_err > 2.0 or disp > 6.5:
+        if med_err > 2.0 or disp > max_disp:
             info["reason"] = "rejected"
             return None, info
         return lat, info
     except Exception as exc:  # noqa: BLE001
         return None, {"reason": f"error: {exc}"}
+
+
+# --------------------------------------------------------------------------- #
+# 帧间模板跟踪：内部十字角标图案模板匹配 + 单应拟合
+#
+# 为什么不用「以先验为中心搜索白色像素质心」直接做逐帧跟踪？
+# 内部交点周围是 4 个 L 形角标（总尺寸比小搜索窗大），先验一旦有偏移，
+# 搜索窗会截断角标的一侧，像素质心被窗口裁剪切向先验中心 → 产生系统偏置，
+# 逐帧累积后会锁定在错误位置/拟合出畸变格点。
+# 改为：从上一帧成功跟踪的格点位置裁出 6 个内部交点的角标图案作为模板，
+# 在当前帧的先验位置附近做归一化相关匹配（峰值位置与先验位置无关），
+# 再做位移一致性筛选 + RANSAC 单应 + 几何合理性校验。
+# --------------------------------------------------------------------------- #
+
+TEMPLATE_HALF_REF = 15.0      # 单个交点模板半径（参考坐标像素）
+TEMPLATE_SEARCH_REF = 40.0    # 模板匹配搜索半径（参考坐标像素；单帧可跟 40px 位移）
+TEMPLATE_SCORE_MIN = 0.35     # 匹配最低归一化相关分数
+TEMPLATE_UPDATE_SCORE = 0.55  # 达到该分数的交点才用新帧图像刷新模板（防遮挡/特效污染）
+ANCHOR_HALF_REF = 13.5        # 内置白色角标模板半宽（与 track_templates.py 一致）
+_LATTICE_EDGE_RATIO = (0.60, 1.65)
+
+
+def extract_junction_templates(gray, lat, half_ref: float = TEMPLATE_HALF_REF) -> dict:
+    """按当前格点表从灰度帧裁出 6 个内部交点周围的角标图案模板。"""
+    H, W = gray.shape[:2]
+    sx, sy = W / REF_W, H / REF_H
+    half = int(round(half_ref * max(sx, sy)))
+    half = max(8, min(half, 48))
+    out: dict = {}
+    for k, m in _INNER_JUNCTIONS:
+        px = int(round(float(lat[m][k][0]) * sx))
+        py = int(round(float(lat[m][k][1]) * sy))
+        if px - half < 0 or py - half < 0 or px + half + 1 > W or py + half + 1 > H:
+            continue
+        out[(k, m)] = gray[py - half:py + half + 1, px - half:px + half + 1].copy()
+    return out
+
+
+def _lattice_plausible(lat, prior) -> bool:
+    """输出格点几何合理性：行列单调（左下/右下方向）且相邻边长度相对先验未突变。"""
+    try:
+        for m in range(GRID_ROWS + 1):
+            for k in range(1, GRID_COLS + 1):
+                if lat[m][k][0] - lat[m][k - 1][0] < 18.0:
+                    return False
+                ln = ((lat[m][k][0] - lat[m][k - 1][0]) ** 2
+                      + (lat[m][k][1] - lat[m][k - 1][1]) ** 2) ** 0.5
+                lo = ((prior[m][k][0] - prior[m][k - 1][0]) ** 2
+                      + (prior[m][k][1] - prior[m][k - 1][1]) ** 2) ** 0.5
+                if lo <= 0 or not (_LATTICE_EDGE_RATIO[0] <= ln / lo <= _LATTICE_EDGE_RATIO[1]):
+                    return False
+        for k in range(GRID_COLS + 1):
+            for m in range(1, GRID_ROWS + 1):
+                if lat[m][k][1] - lat[m - 1][k][1] < 12.0:
+                    return False
+                ln = ((lat[m][k][0] - lat[m - 1][k][0]) ** 2
+                      + (lat[m][k][1] - lat[m - 1][k][1]) ** 2) ** 0.5
+                lo = ((prior[m][k][0] - prior[m - 1][k][0]) ** 2
+                      + (prior[m][k][1] - prior[m - 1][k][1]) ** 2) ** 0.5
+                if lo <= 0 or not (_LATTICE_EDGE_RATIO[0] <= ln / lo <= _LATTICE_EDGE_RATIO[1]):
+                    return False
+        for m in range(GRID_ROWS + 1):
+            for k in range(GRID_COLS + 1):
+                if not (-REF_W < lat[m][k][0] < 2 * REF_W and -REF_H < lat[m][k][1] < 2 * REF_H):
+                    return False
+    except Exception:
+        return False
+    return True
+
+
+def refine_lattice_template(gray, view: str, prior, templates: dict, *,
+                            search_ref: float = TEMPLATE_SEARCH_REF,
+                            score_min: float = TEMPLATE_SCORE_MIN,
+                            spread_ref: float = 14.0, max_disp: float = 45.0,
+                            mask: bool = False, method: str = "template"):
+    """用角标图案模板在当前帧匹配 6 个内部交点并拟合单应。
+
+    - mask=False：模板是上一帧的灰度图块（帧间跟踪，含背景纹理，区分度高）；
+    - mask=True：模板是内置白色角标 mask 图案，在白色像素 mask 图里匹配
+      （锚点/初始捕获/重捕获，不依赖背景纹理）。
+    返回 (refined_lattice_ref, info)；info["method"] = method，其中 scores 为
+    每个交点的匹配分数（供调用方决定是否刷新模板）。
+    """
+    if gray is None or getattr(gray, "size", 0) == 0 or not templates:
+        return None, {"method": method, "reason": "no_input"}
+    try:
+        import cv2
+        H, W = gray.shape[:2]
+        sx, sy = W / REF_W, H / REF_H
+        image = _white_mask(gray) if mask else gray
+        search = max(12, int(round(search_ref * max(sx, sy))))
+        obs: list[tuple[int, int, float, float]] = []
+        scores: dict = {}
+        for k, m in _INNER_JUNCTIONS:
+            tpl = templates.get((k, m))
+            if tpl is None:
+                continue
+            th, tw = tpl.shape[:2]
+            px = float(prior[m][k][0]) * sx
+            py = float(prior[m][k][1]) * sy
+            x0 = int(round(px - tw // 2 - search))
+            y0 = int(round(py - th // 2 - search))
+            x1 = x0 + tw + 2 * search
+            y1 = y0 + th + 2 * search
+            pad_l, pad_t = max(0, -x0), max(0, -y0)
+            pad_r, pad_b = max(0, x1 - W), max(0, y1 - H)
+            xa, ya, xb, yb = max(0, x0), max(0, y0), min(W, x1), min(H, y1)
+            if xb - xa < tw or yb - ya < th:
+                continue
+            area = image[ya:yb, xa:xb]
+            if pad_l or pad_t or pad_r or pad_b:
+                area = cv2.copyMakeBorder(area, pad_t, pad_b, pad_l, pad_r,
+                                          cv2.BORDER_CONSTANT, value=0)
+            if mask:
+                area = area.astype(np.float32)
+                tpl = tpl.astype(np.float32)
+            res = cv2.matchTemplate(area, tpl, cv2.TM_CCOEFF_NORMED)
+            _mn, mx, _ml, loc = cv2.minMaxLoc(res)
+            sc = float(mx)
+            scores[(k, m)] = round(sc, 2)
+            if sc >= score_min:
+                cx = (xa - pad_l) + loc[0] + tw // 2
+                cy = (ya - pad_t) + loc[1] + th // 2
+                obs.append((k, m, float(cx), float(cy)))
+        if len(obs) < 5:
+            return None, {"method": method, "reason": "few_matches", "scores": scores}
+        # 位移一致性：相邻帧 / 默认机位的 6 个交点位移场平滑（只允许透视造成的几像素差异）
+        du = np.array([(cx / sx - prior[m][k][0], cy / sy - prior[m][k][1])
+                       for k, m, cx, cy in obs], np.float32)
+        med = np.median(du, axis=0)
+        keep = [o for o, d in zip(obs, du)
+                if float(np.hypot(d[0] - med[0], d[1] - med[1])) <= spread_ref]
+        if len(keep) < 5:
+            return None, {"method": method, "reason": "inconsistent", "scores": scores}
+        canon = np.array([[float(k), float(m)] for k, m, _cx, _cy in keep], np.float32)
+        pts = np.array([[cx, cy] for _k, _m, cx, cy in keep], np.float32)
+        Hm, hmask = cv2.findHomography(canon, pts, cv2.RANSAC, 2.0)
+        if Hm is None or hmask is None:
+            return None, {"method": method, "reason": "homography_failed", "scores": scores}
+        mask_flat = hmask.ravel().astype(bool)
+        inl = int(mask_flat.sum())
+        if inl < 5:
+            return None, {"method": method, "reason": "few_inliers",
+                          "inliers": inl, "scores": scores}
+        Hm2, _ = cv2.findHomography(canon[mask_flat], pts[mask_flat], 0)
+        if Hm2 is not None:
+            Hm = Hm2
+        lat = []
+        for m in range(GRID_ROWS + 1):
+            row = []
+            for k in range(GRID_COLS + 1):
+                p = Hm @ np.array([float(k), float(m), 1.0])
+                row.append([float(p[0] / p[2] / sx), float(p[1] / p[2] / sy)])
+            lat.append(row)
+        proj = (Hm @ np.vstack([canon[mask_flat].T, np.ones(inl)])).T
+        proj = proj[:, :2] / proj[:, 2:3]
+        med_err = float(np.median(np.linalg.norm(proj - pts[mask_flat], axis=1)))
+        disps = [float(np.hypot(lat[m][k][0] - prior[m][k][0],
+                                lat[m][k][1] - prior[m][k][1]))
+                 for m in range(GRID_ROWS + 1) for k in range(GRID_COLS + 1)]
+        mean_disp = float(np.mean(disps))
+        max_disp_v = float(np.max(disps))
+        info = {"method": method, "n": len(obs), "inliers": inl,
+                "med_err_px": round(med_err, 2), "mean_disp_ref": round(mean_disp, 2),
+                "max_disp_ref": round(max_disp_v, 2), "scores": scores}
+        if med_err > 2.0 or mean_disp > max_disp or max_disp_v > max_disp * 1.7:
+            info["reason"] = "rejected"
+            return None, info
+        if not _lattice_plausible(lat, prior):
+            info["reason"] = "implausible"
+            return None, info
+        return lat, info
+    except Exception as exc:  # noqa: BLE001
+        return None, {"method": method, "reason": f"error: {exc}"}
+
+
+def _roi_gray_small(gray):
+    """战场区域（避开固定 UI）灰度缩小一半，用于相位相关粗估整帧平移。"""
+    try:
+        import cv2
+        H, W = gray.shape[:2]
+        x1, x2 = int(W * 0.17), int(W * 0.86)
+        y1, y2 = int(H * 0.10), int(H * 0.88)
+        if x2 - x1 < 32 or y2 - y1 < 32:
+            return None
+        roi = gray[y1:y2, x1:x2].astype(np.float32)
+        return cv2.resize(roi, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    except Exception:
+        return None
+
+
+# --------------------------------------------------------------------------- #
+# 共享的格子跟踪状态（识别线程 / 快速角标跟踪线程 / 界面 共享）
+# --------------------------------------------------------------------------- #
+
+class GridTrackState:
+    """按视角保存当前跟踪到的格点表（参考坐标）。
+
+    - lattice(view) 为 None 表示还没成功定位过 → 界面用内置标定；
+    - track(frame, view) 逐帧定位，按可靠性依次尝试：
+      0) 内置白色角标模板锚点：首次捕获（默认标定 ±18px 内）与周期校验（镜头复位/纠漂）；
+      1) 帧间灰度模板跟踪（上一帧角标图案在新帧匹配，不受先验位置偏置影响）；
+      2) 帧间模板失败时用内置白色角标模板以当前格点为中心重捕获；
+      3) 仍失败时相位相关粗估整帧平移，预测后再窄范围匹配；
+      无内置模板数据时退回旧的白色质心捕获/精修（单元测试 / 降级路径）。
+      失败返回 None 且保持上次格点不动（不会把错误观测写进去）；
+    - set_refined 总是把最新观测写回（作为下一帧先验，吸收缓慢漂移），
+      但只有格点与上次通知界面的位置相差超过 _NOTIFY_EPS 才递增 version，
+      避免镜头静止时每帧亚像素抖动导致蒙版层无谓重绘；
+    - clear 会清空格点/模板/计数并递增 version。
+    """
+
+    _NOTIFY_EPS = 0.2             # 参考像素；最大格点位移超过该值才通知界面重绘
+    _CAPTURE_MAX_DISP = 8.0       # 降级路径：白色质心初始捕获允许的平均偏移
+    _ANCHOR_SEARCH_REF = 18.0     # 锚点搜索半径（参考像素；< 半个格距，避免跳到相邻交点）
+    _ANCHOR_CAPTURE_DISP = 20.0   # 初始捕获（cur 为空）允许与默认标定的平均偏差
+    _ANCHOR_VERIFY_DISP = 8.0     # 周期校验只接受基本回到默认机位的结果
+    _RECAPTURE_SEARCH_REF = 22.0  # 以当前格点为中心的内置模板重捕获半径
+    _ANCHOR_PERIOD = 4            # 每 N 次 track 做一次默认机位锚点校验（约 0.3s）
+
+    def __init__(self, builtin_templates=None) -> None:
+        import threading
+        self._lock = threading.Lock()
+        self._lat: dict[str, Optional[list]] = {"2d": None, "3d": None}
+        self._shown: dict[str, Optional[list]] = {"2d": None, "3d": None}
+        self._ver: dict[str, int] = {"2d": 0, "3d": 0}
+        self._tpl: dict[str, Optional[dict]] = {"2d": None, "3d": None}
+        self._prev_small: dict = {"2d": None, "3d": None}
+        self._tick: dict[str, int] = {"2d": 0, "3d": 0}
+        # None = 首次使用时从 track_templates 懒加载；{} = 显式禁用（测试合成场景用）
+        self._builtin_raw = builtin_templates
+        self._builtin_px: dict = {}
+        self.current_view = "3d"
+        self.fast_active = False
+
+    @staticmethod
+    def _norm_view(view: str) -> str:
+        return "2d" if view == "2d" else "3d"
+
+    @staticmethod
+    def _lattice_mean_diff(a, b) -> float:
+        try:
+            vals = [float(np.hypot(a[m][k][0] - b[m][k][0], a[m][k][1] - b[m][k][1]))
+                    for m in range(GRID_ROWS + 1) for k in range(GRID_COLS + 1)]
+            return float(sum(vals) / len(vals))
+        except Exception:
+            return 999.0
+
+    def lattice(self, view: str) -> Optional[list]:
+        with self._lock:
+            lat = self._lat[self._norm_view(view)]
+            if lat is None:
+                return None
+            return [[(float(x), float(y)) for x, y in row] for row in lat]
+
+    def version(self, view: str) -> int:
+        with self._lock:
+            return self._ver[self._norm_view(view)]
+
+    def prior(self, view: str) -> list:
+        lat = self.lattice(view)
+        return lat if lat is not None else default_lattice(view)
+
+    def is_custom(self, view: str) -> bool:
+        return self.lattice(view) is not None
+
+    def _builtin_locked(self) -> dict:
+        if self._builtin_raw is None:
+            try:
+                from .track_templates import load_builtin_templates
+                self._builtin_raw = load_builtin_templates()
+            except Exception:
+                self._builtin_raw = {}
+        return self._builtin_raw if isinstance(self._builtin_raw, dict) else {}
+
+    def _builtin_px_locked(self, v: str, shape):
+        """按当前帧像素尺度缩放内置模板（1837×1037 时尺寸一致、不缩放）。"""
+        base = self._builtin_locked().get(v)
+        if not base:
+            return None
+        H, W = shape[:2]
+        sx, sy = W / REF_W, H / REF_H
+        half_px = max(8, int(round(ANCHOR_HALF_REF * max(sx, sy))))
+        size = 2 * half_px + 1
+        key = (v, size)
+        cached = self._builtin_px.get(key)
+        if cached is not None:
+            return cached
+        out: dict = {}
+        try:
+            import cv2
+            for k, tpl in base.items():
+                arr = np.asarray(tpl, np.float32)
+                if arr.shape[0] == size and arr.shape[1] == size:
+                    out[k] = arr
+                else:
+                    out[k] = cv2.resize(arr, (size, size), interpolation=cv2.INTER_LINEAR)
+        except Exception:
+            out = dict(base)
+        self._builtin_px[key] = out
+        return out
+
+    def _store_locked(self, v: str, norm: list) -> None:
+        self._lat[v] = norm
+        shown = self._shown[v]
+        changed = shown is None
+        if not changed:
+            try:
+                diff = max(
+                    ((norm[m][k][0] - shown[m][k][0]) ** 2
+                     + (norm[m][k][1] - shown[m][k][1]) ** 2) ** 0.5
+                    for m in range(len(norm)) for k in range(len(norm[m])))
+                changed = diff > self._NOTIFY_EPS
+            except Exception:
+                changed = True
+        if changed:
+            self._shown[v] = norm
+            self._ver[v] += 1
+
+    def set_refined(self, view: str, lat: list) -> None:
+        v = self._norm_view(view)
+        try:
+            norm = [[(float(x), float(y)) for x, y in row] for row in lat]
+        except Exception:
+            return
+        with self._lock:
+            self._store_locked(v, norm)
+
+    def track(self, frame_bgr, view: str):
+        """推进一帧跟踪，返回 (lattice_ref | None, info)。
+
+        线程安全：Detector 慢通道与快速角标跟踪线程都调用这里，共用格点与模板状态。
+        """
+        v = self._norm_view(view)
+        if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
+            return None, {"reason": "no_frame"}
+        try:
+            import cv2
+            gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        except Exception:
+            gray = frame_bgr if getattr(frame_bgr, "ndim", 0) == 2 else None
+        if gray is None:
+            return None, {"reason": "bad_frame"}
+        with self._lock:
+            cur = self._lat[v]
+            tpl = self._tpl[v]
+            prev_small = self._prev_small[v]
+            small = _roi_gray_small(gray)
+            builtin = self._builtin_px_locked(v, gray.shape)
+            tick = self._tick[v]
+            self._tick[v] = tick + 1
+            chosen = None
+            info: dict = {"reason": "lost"}
+            method = ""
+
+            # 0) 内置白色角标模板锚点：初始捕获 / 周期校验（镜头复位、累计漂移纠正）
+            anchor_due = cur is None or (tick % self._ANCHOR_PERIOD == 0)
+            if builtin and anchor_due:
+                limit = self._ANCHOR_CAPTURE_DISP if cur is None else self._ANCHOR_VERIFY_DISP
+                a_lat, a_info = refine_lattice_template(
+                    gray, v, default_lattice(v), builtin,
+                    search_ref=self._ANCHOR_SEARCH_REF, score_min=0.32,
+                    spread_ref=10.0, max_disp=limit, mask=True, method="anchor")
+                if a_lat is not None:
+                    if cur is None:
+                        chosen, info, method = a_lat, a_info, "anchor"
+                    elif self._lattice_mean_diff(a_lat, cur) > 2.5:
+                        chosen, info, method = a_lat, a_info, "anchor-reset"
+
+            # 1) 帧间模板匹配：上一帧角标图案在本帧先验位置附近匹配
+            if chosen is None and cur is not None and tpl:
+                lat, t_info = refine_lattice_template(gray, v, cur, tpl)
+                if lat is not None:
+                    chosen, info, method = lat, t_info, "template"
+
+            # 2) 帧间模板失败：内置白色角标模板以当前格点为中心重捕获（掉帧/快速拖动）
+            if chosen is None and cur is not None and builtin:
+                r_lat, r_info = refine_lattice_template(
+                    gray, v, cur, builtin, search_ref=self._RECAPTURE_SEARCH_REF,
+                    score_min=0.32, spread_ref=10.0, max_disp=26.0,
+                    mask=True, method="anchor-recapture")
+                if r_lat is not None:
+                    chosen, info, method = r_lat, r_info, "anchor-recapture"
+
+            # 3) 仍失败：相位相关粗估整帧平移，预测后窄范围再匹配
+            if chosen is None and cur is not None and prev_small is not None \
+                    and small is not None and prev_small.shape == small.shape:
+                try:
+                    (dx, dy), resp = cv2.phaseCorrelate(prev_small, small)
+                except Exception:
+                    dx = dy = 0.0
+                    resp = 0.0
+                if resp >= 0.12 and abs(dx) < 260 and abs(dy) < 260:
+                    H, W = gray.shape[:2]
+                    dxr = (dx / 0.5) * REF_W / max(1, W)
+                    dyr = (dy / 0.5) * REF_H / max(1, H)
+                    pred = [[(x + dxr, y + dyr) for x, y in row] for row in cur]
+                    if tpl:
+                        lat, p_info = refine_lattice_template(
+                            gray, v, pred, tpl, search_ref=18.0, max_disp=28.0)
+                        if lat is not None:
+                            chosen, info, method = lat, p_info, "template+phase"
+                    if chosen is None and builtin:
+                        lat, p_info = refine_lattice_template(
+                            gray, v, pred, builtin, search_ref=16.0, score_min=0.32,
+                            spread_ref=10.0, max_disp=26.0, mask=True,
+                            method="anchor+phase")
+                        if lat is not None:
+                            chosen, info, method = lat, p_info, "anchor+phase"
+
+            # 4) 无内置模板数据时的降级路径（单元测试合成场景 / 模板数据缺失）
+            if chosen is None and not builtin:
+                if cur is None:
+                    lat, _c_info = refine_lattice(
+                        gray, v, prior=None, search_r=15.0,
+                        max_disp=self._CAPTURE_MAX_DISP, min_inliers=5)
+                    if lat is not None:
+                        chosen = [[[float(x), float(y)] for x, y in row] for row in lat]
+                        info = {"method": "capture", "reason": ""}
+                        method = "capture"
+                else:
+                    lat, _c_info = refine_lattice(
+                        gray, v, prior=cur, search_r=15.0, max_disp=22.0, min_inliers=5)
+                    if lat is not None:
+                        chosen = [[[float(x), float(y)] for x, y in row] for row in lat]
+                        info = {"method": "white", "reason": ""}
+                        method = "white"
+
+            self._prev_small[v] = small
+            if chosen is None:
+                return None, info
+            norm = [[[float(x), float(y)] for x, y in row] for row in chosen]
+            self._store_locked(v, norm)
+            # 刷新帧间模板：帧间跟踪只更新高分交点（低分可能是角色/特效遮挡，保留旧模板）；
+            # 锚点/捕获定位确定后用当前帧重新裁一套干净模板。
+            scores = info.get("scores") if isinstance(info, dict) else None
+            if method in ("template", "template+phase") and tpl and isinstance(scores, dict):
+                fresh = extract_junction_templates(gray, norm)
+                new_tpl = dict(tpl)
+                for key, tpl_img in fresh.items():
+                    if float(scores.get(key, 0.0)) >= TEMPLATE_UPDATE_SCORE:
+                        new_tpl[key] = tpl_img
+                self._tpl[v] = new_tpl or None
+            elif method in ("anchor", "anchor-reset", "anchor-recapture",
+                            "anchor+phase", "capture", "white"):
+                self._tpl[v] = extract_junction_templates(gray, norm) or None
+            return [[(float(x), float(y)) for x, y in row] for row in norm], info
+
+    def clear(self, view: Optional[str] = None) -> None:
+        with self._lock:
+            views = [self._norm_view(view)] if view else ["2d", "3d"]
+            for v in views:
+                self._lat[v] = None
+                self._shown[v] = None
+                self._tpl[v] = None
+                self._prev_small[v] = None
+                self._tick[v] = 0
+                self._ver[v] += 1
+
+
+GRID_TRACK = GridTrackState()
 
 
 

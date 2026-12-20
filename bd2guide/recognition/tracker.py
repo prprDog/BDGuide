@@ -33,6 +33,8 @@ class TrackerState:
     # 角色服装展示页（phase == "role_screen" 时有效）
     costume_title: str = ""
     costume_level: Optional[int] = None
+    # 战斗规划画面视角（phase == "planning" 时有效）："2d" / "3d"
+    battle_view: str = ""
     timestamp: float = field(default_factory=time.time)
     debug: str = ""
 
@@ -57,6 +59,8 @@ class Tracker:
         self.costume_level: Optional[int] = None
         self.costume_cand: Optional[tuple[str, Optional[int]]] = None
         self.costume_cand_count = 0
+        # 战斗规划画面视角
+        self.battle_view = ""
 
     def reset_for_no_window(self, now: Optional[float] = None) -> TrackerState:
         now = now if now is not None else time.time()
@@ -72,6 +76,7 @@ class Tracker:
         self.costume_level = None
         self.costume_cand = None
         self.costume_cand_count = 0
+        self.battle_view = ""
         self.last_signal_ts = None
         return self._state(now, stage_changed=False, turn_changed=False, entered=False)
 
@@ -90,6 +95,7 @@ class Tracker:
             entered_tactics=entered,
             costume_title=self.costume_title if in_role else "",
             costume_level=self.costume_level if in_role else None,
+            battle_view=self.battle_view if self.phase == "planning" else "",
             timestamp=now,
             debug=debug,
         )
@@ -178,6 +184,8 @@ class Tracker:
             self.last_kind = "planning"
             self.last_signal_ts = now
             self.in_tactics = True
+            if det.battle_view:
+                self.battle_view = det.battle_view
         elif det.title_seen:
             self.phase = "stage_popup" if det.stage is not None else "stage_list"
             self.last_kind = "popup" if det.stage is not None else "list"

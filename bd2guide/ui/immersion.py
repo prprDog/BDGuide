@@ -1,0 +1,303 @@
+"""沉浸模式：覆盖在游戏客户区上的点击穿透透明蒙版层 + 小「退出沉浸」悬浮按钮。"""
+from __future__ import annotations
+
+from typing import Callable, Optional
+
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QFontMetrics,
+    QPainter,
+    QPen,
+    QPixmap,
+    QPolygonF,
+)
+from PySide6.QtWidgets import QWidget
+
+from .. import immersion as imm
+from . import theme
+
+
+def _elide(fm: QFontMetrics, text: str, width: float) -> str:
+    if width <= 2:
+        return ""
+    return fm.elidedText(str(text or ""), Qt.TextElideMode.ElideRight, int(width))
+
+
+class ImmersionOverlay(QWidget):
+    """透明、置顶、点击穿透的蒙版层，覆盖整个游戏客户区（仅负责绘制）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowTransparentForInput
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setObjectName("immOverlay")
+        self.setWindowTitle("BD2 沉浸蒙版")
+        self.setStyleSheet("QWidget#immOverlay { background: transparent; }")
+        self._payload: Optional[dict] = None
+
+    def set_payload(self, payload: Optional[dict]) -> None:
+        self._payload = payload
+        self.update()
+
+    # ------------------------------------------------------------------ 绘制
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        payload = self._payload
+        if not payload:
+            return
+        w, h = self.width(), self.height()
+        if w < 32 or h < 32:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        sx, sy = w / imm.REF_W, h / imm.REF_H
+
+        # 1) 左侧竖列：角色行动顺序 / 操作提示蒙版
+        for i, item in enumerate(payload.get("order") or []):
+            self._paint_roster_slot(p, item, i, sx, sy)
+
+        # 2) 战场格子：人物站位蒙版（2D / 3D 使用各自的格子几何）
+        view = payload.get("view") or "3d"
+        if payload.get("grid_ready", True):
+            for cell in payload.get("cells") or []:
+                self._paint_cell_mask(p, cell, view, sx, sy)
+
+        # 顶部提示（如攻略未覆盖当前回合）
+        notice = payload.get("notice") or ""
+        if notice:
+            self._paint_notice(p, notice, sx, sy)
+        p.end()
+
+    def _paint_roster_slot(self, p: QPainter, item: dict, i: int, sx: float, sy: float) -> None:
+        # --- 半透明提示条（位于左侧竖列头像右边）---
+        x0, y0, x1, y1 = imm.roster_panel_rect(i)
+        panel = QRectF(x0 * sx, y0 * sy, (x1 - x0) * sx, (y1 - y0) * sy)
+        p.setPen(QPen(QColor(242, 179, 80, 175), 1.4))
+        p.setBrush(QBrush(QColor(8, 14, 24, 214)))
+        p.drawRoundedRect(panel, 9, 9)
+
+        cy = (y0 + y1) / 2.0
+        order_num = str(item.get("order", i + 1))
+
+        # --- 面板内：序号圆 ---
+        ccx, r_small = x0 + 23.0, 13.5
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(QColor(theme.ACCENT)))
+        p.drawEllipse(QRectF((ccx - r_small) * sx, (cy - r_small) * sy,
+                             2 * r_small * sx, 2 * r_small * sy))
+        sf = QFont(self.font())
+        sf.setPixelSize(15)
+        sf.setBold(True)
+        p.setFont(sf)
+        p.setPen(QColor("#231707"))
+        p.drawText(QRectF((ccx - r_small) * sx, (cy - r_small) * sy,
+                          2 * r_small * sx, 2 * r_small * sy),
+                   int(Qt.AlignmentFlag.AlignCenter), order_num)
+
+        # --- wiki 头像 ---
+        av_pm: Optional[QPixmap] = item.get("avatar_pm")
+        av_size = 46.0
+        ax = x0 + 42.0
+        ay = cy - av_size / 2.0
+        if av_pm is not None and not av_pm.isNull():
+            p.drawPixmap(QRectF(ax * sx, ay * sy, av_size * sx, av_size * sy),
+                         av_pm, QRectF(av_pm.rect()))
+
+        # --- 名字 ---
+        nf = QFont(self.font())
+        nf.setPixelSize(15)
+        nf.setBold(True)
+        p.setFont(nf)
+        fm = QFontMetrics(nf)
+        name = str(item.get("name") or "")
+        nx, nw = x0 + 98.0, 100.0
+        p.setPen(QColor(theme.TEXT))
+        p.drawText(QRectF(nx * sx, (cy - 11) * sy, nw * sx, 22 * sy),
+                   int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                   _elide(fm, name, nw * sx))
+
+        # --- 操作图标 ---
+        apm: Optional[QPixmap] = item.get("action_pm")
+        ic_size = 24.0
+        ix = x0 + 202.0
+        iy = cy - ic_size / 2.0
+        if apm is not None and not apm.isNull():
+            p.drawPixmap(QRectF(ix * sx, iy * sy, ic_size * sx, ic_size * sy),
+                         apm, QRectF(apm.rect()))
+
+        # --- 操作文字：彩色操作类型 + 技能名 ---
+        tx, tw = x0 + 232.0, (x1 - 8.0) - (x0 + 232.0)
+        af = QFont(self.font())
+        af.setPixelSize(12)
+        af.setBold(True)
+        p.setFont(af)
+        fam = QFontMetrics(af)
+        action = str(item.get("action") or "")
+        action_color = QColor(theme.ACTION_COLORS.get(item.get("action_type") or "", theme.MUTED))
+        p.setPen(action_color)
+        p.drawText(QRectF(tx * sx, (cy - 10) * sy, tw * sx, 20 * sy),
+                   int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                   _elide(fam, action, tw * sx))
+        aw = fam.horizontalAdvance(action) + 6
+        skill = str(item.get("skill") or "")
+        if skill and aw < tw - 20:
+            mf = QFont(self.font())
+            mf.setPixelSize(12)
+            p.setFont(mf)
+            fmm = QFontMetrics(mf)
+            p.setPen(QColor("#c7d6ea"))
+            p.drawText(QRectF((tx + aw) * sx, (cy - 10) * sy, (tw - aw) * sx, 20 * sy),
+                       int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                       _elide(fmm, skill, (tw - aw) * sx))
+
+    def _paint_cell_mask(self, p: QPainter, cell: dict, view: str, sx: float, sy: float) -> None:
+        row, col = int(cell.get("row") or 1), int(cell.get("col") or 1)
+        if not (1 <= row <= imm.GRID_ROWS and 1 <= col <= imm.GRID_COLS):
+            return
+        quad_ref = imm.cell_quad(view, row, col, shrink=0.90)
+        quad = [QPointF(x * sx, y * sy) for x, y in quad_ref]
+        cx = sum(pt.x() for pt in quad) / 4.0
+        cy = sum(pt.y() for pt in quad) / 4.0
+        k = imm.cell_scale(view, row, col) * (sx + sy) / 2.0  # 参考单位 → 控件像素
+
+        action_type = cell.get("action_type") or ""
+        color = QColor(theme.ACTION_COLORS.get(action_type, theme.ACCENT))
+        fill = QColor(color)
+        fill.setAlpha(70)
+        pen = QColor(color)
+        pen.setAlpha(240)
+        p.setPen(QPen(pen, max(1.6, 2.6 * k)))
+        p.setBrush(QBrush(fill))
+        p.drawPolygon(QPolygonF(quad))
+
+        # 头像
+        av_pm: Optional[QPixmap] = cell.get("avatar_pm")
+        av_size = 38.0 * k
+        if av_pm is not None and not av_pm.isNull():
+            p.drawPixmap(QRectF(cx - av_size / 2.0, cy - 35.0 * k, av_size, av_size),
+                         av_pm, QRectF(av_pm.rect()))
+
+        # 名字（带描边阴影）
+        top_w = ((quad[1].x() - quad[0].x()) ** 2 + (quad[1].y() - quad[0].y()) ** 2) ** 0.5
+        name = str(cell.get("name") or "")
+        nf = QFont(self.font())
+        nf.setPixelSize(max(9, int(round(13 * k))))
+        nf.setBold(True)
+        fm = QFontMetrics(nf)
+        name_w = max(24.0, top_w - 8.0 * k)
+        name_txt = _elide(fm, name, name_w)
+        self._draw_text_shadow(p, nf, QRectF(cx - name_w / 2.0, cy + 2.0 * k, name_w, 16.0 * k),
+                               name_txt, "#ffffff", "#08101c")
+
+        # 操作类型文字
+        action = str(cell.get("action") or "")
+        af = QFont(self.font())
+        af.setPixelSize(max(8, int(round(11 * k))))
+        af.setBold(True)
+        fam = QFontMetrics(af)
+        act_txt = _elide(fam, action, max(24.0, top_w - 6.0 * k))
+        self._draw_text_shadow(p, af, QRectF(cx - top_w / 2.0, cy + 17.5 * k, top_w, 15.0 * k),
+                               act_txt, color.name(), "#08101c")
+
+        # 行动顺序小徽章（贴近格子左上角）
+        order = int(cell.get("order") or 0)
+        if order:
+            bx = quad[0].x() + (cx - quad[0].x()) * 0.30
+            by = quad[0].y() + (cy - quad[0].y()) * 0.30
+            r_b = max(8.0, 12.0 * k)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(QColor(theme.ACCENT)))
+            p.drawEllipse(QRectF(bx - r_b, by - r_b, 2 * r_b, 2 * r_b))
+            of = QFont(self.font())
+            of.setPixelSize(max(9, int(round(13 * k))))
+            of.setBold(True)
+            p.setFont(of)
+            p.setPen(QColor("#231707"))
+            p.drawText(QRectF(bx - r_b, by - r_b, 2 * r_b, 2 * r_b),
+                       int(Qt.AlignmentFlag.AlignCenter), str(order))
+
+    def _draw_text_shadow(self, p: QPainter, font: QFont, rect: QRectF, text: str,
+                          color: str, shadow: str) -> None:
+        if not text:
+            return
+        p.setFont(font)
+        p.setPen(QColor(shadow))
+        p.drawText(rect.translated(1.2, 1.2), int(Qt.AlignmentFlag.AlignCenter), text)
+        p.setPen(QColor(color))
+        p.drawText(rect, int(Qt.AlignmentFlag.AlignCenter), text)
+
+    def _paint_notice(self, p: QPainter, text: str, sx: float, sy: float) -> None:
+        f = QFont(self.font())
+        f.setPixelSize(14)
+        f.setBold(True)
+        fm = QFontMetrics(f)
+        tw = min(fm.horizontalAdvance(text) + 40, self.width() - 40)
+        th = 34.0
+        x = (self.width() - tw) / 2.0
+        y = 86.0 * sy
+        rect = QRectF(x, y, tw, th * sy)
+        p.setPen(QPen(QColor(242, 179, 80, 200), 1.4))
+        p.setBrush(QBrush(QColor(8, 14, 24, 224)))
+        p.drawRoundedRect(rect, 8, 8)
+        p.setFont(f)
+        p.setPen(QColor("#ffd67a"))
+        p.drawText(rect, int(Qt.AlignmentFlag.AlignCenter), _elide(fm, text, tw - 16))
+
+
+class ImmersionExitBar(QWidget):
+    """沉浸模式下的小悬浮「退出沉浸」按钮（可点击、始终置顶）。"""
+
+    W, H = 108, 28
+
+    def __init__(self, on_exit: Callable[[], None]) -> None:
+        super().__init__()
+        self._on_exit = on_exit
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFixedSize(self.W, self.H)
+        self.setWindowTitle("BD2 退出沉浸")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("退出沉浸模式，恢复侧边指南窗口")
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        p.setPen(QPen(QColor(242, 179, 80, 225), 1.4))
+        p.setBrush(QBrush(QColor(12, 18, 30, 235)))
+        p.drawRoundedRect(rect, 13, 13)
+        f = QFont(self.font())
+        f.setPixelSize(12)
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(QColor("#ffd67a"))
+        p.drawText(rect, int(Qt.AlignmentFlag.AlignCenter), "✕ 退出沉浸")
+        p.end()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            cb = self._on_exit
+            if cb is not None:
+                cb()
+            event.accept()
+            return
+        super().mousePressEvent(event)

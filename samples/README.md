@@ -18,5 +18,9 @@
 | `char_09_costume3.png` | 达非「暑假 +5」（多服装 chibi：暑假/另一套） | 2047×1155 |
 | `char_10_costume4.png` | 达非「明月」（点击第二个 chibi 后左上角名称变化） | 2047×1155 |
 | `e2e_costume_*.png` | 服装攻略实机联调（自动识别/换服装/手动/恢复） | 404×850 |
+| `imm3d_s1..s9.png` | 9 关 3D 规划画面（沉浸模式 3D 通用格点标定用） | 1837×1037 |
+| `imm_plan_2d.png`、`imm_stage2_2d.png` | 2D 俯视网格规划画面（2D 标定与视角判别样本） | 1837×1037 |
+| `imm_preview_*.png` | `tools/imm_preview.py` 生成的沉浸蒙版叠加预览 | 1837×1037 |
+| `imm_live_full*.png` | 沉浸模式实机全屏截图（含点击穿透切 2D 视角） | 2560×1440 |
 
 离线验证：`python tools/offline_test.py`

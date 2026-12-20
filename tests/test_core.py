@@ -370,6 +370,50 @@ class TestRoleDex(unittest.TestCase):
         self.assertEqual((r[0].name, r[1].name), ("厄尔比斯", "救赎之手"))
 
 
+class TestImmersion(unittest.TestCase):
+    def test_cell_quads_geometry(self):
+        from bd2guide import immersion as imm
+        for view in ("2d", "3d"):
+            centers = {}
+            for r in range(1, imm.GRID_ROWS + 1):
+                for c in range(1, imm.GRID_COLS + 1):
+                    quad = imm.cell_quad(view, r, c)
+                    self.assertEqual(len(quad), 4)
+                    for x, y in quad:
+                        self.assertTrue(0 < x < 1920 and 0 < y < 1080, (view, r, c, x, y))
+                    cx, cy = imm.cell_center(view, r, c)
+                    centers[(r, c)] = (cx, cy)
+                    self.assertTrue(0.55 <= imm.cell_scale(view, r, c) <= 1.15)
+            self.assertEqual(len(set((round(x, 1), round(y, 1)) for x, y in centers.values())), 12)
+            # 同行：列越大中心越靠右；同列：行越大中心越靠下
+            self.assertLess(centers[(1, 1)][0], centers[(1, 2)][0])
+            self.assertLess(centers[(1, 1)][1], centers[(2, 1)][1])
+        # 2D 与 3D 是两套不同的几何
+        self.assertNotAlmostEqual(imm.cell_center("2d", 1, 1)[0], imm.cell_center("3d", 1, 1)[0], places=1)
+        # 3D 格子沿透视，靠前的行格子更小（缩放系数）
+        self.assertNotAlmostEqual(imm.cell_scale("3d", 1, 1), imm.cell_scale("3d", 3, 4), places=2)
+
+    def test_roster_geometry(self):
+        from bd2guide import immersion as imm
+        x0, y0, x1, y1 = imm.roster_row_rect(0)
+        x0b, y0b, x1b, y1b = imm.roster_row_rect(1)
+        self.assertAlmostEqual(y0b - y0, 84.5 * 1080 / 1037, places=3)
+        self.assertLess(x0, x1)
+        px0, py0, px1, py1 = imm.roster_panel_rect(0)
+        self.assertGreater(px0, x1)  # 提示条在头像右侧
+        self.assertLess(px0, px1)
+
+    def test_detect_battle_view(self):
+        import numpy as np
+        from bd2guide.immersion import detect_battle_view
+        gray = np.full((120, 200, 3), 120, dtype=np.uint8)  # 低饱和、中等亮度 → 2D
+        self.assertEqual(detect_battle_view(gray), "2d")
+        color = np.zeros((120, 200, 3), dtype=np.uint8)
+        color[..., 0] = 220; color[..., 1] = 80; color[..., 2] = 20  # 高饱和场景 → 3D
+        self.assertEqual(detect_battle_view(color), "3d")
+        self.assertEqual(detect_battle_view(None), "3d")
+
+
 class TestTracker(unittest.TestCase):
     def test_full_flow(self):
         tr = Tracker()
@@ -493,6 +537,24 @@ class TestTracker(unittest.TestCase):
         st = tr.update(RawDetection(role_marker=True, costume_title="纯白圣诞"), now=t + 8.0)
         self.assertEqual(st.phase, "role_screen")
         self.assertEqual(st.costume_title, "纯白圣诞")
+
+    def test_battle_view_in_planning(self):
+        tr = Tracker()
+        t = 9000.0
+        st = tr.update(RawDetection(title_seen=True, stage=1), now=t)
+        st = tr.update(RawDetection(turn=1, battle_view="2d"), now=t + 0.4)
+        self.assertEqual(st.phase, "planning")
+        self.assertEqual(st.battle_view, "2d")
+        st = tr.update(RawDetection(turn=1, battle_view="3d"), now=t + 0.8)
+        self.assertEqual(st.battle_view, "3d")
+        # 离开规划画面后不再暴露 battle_view
+        st = tr.update(RawDetection(title_seen=True), now=t + 1.2)
+        self.assertEqual(st.phase, "stage_list")
+        self.assertEqual(st.battle_view, "")
+        # 回到规划画面且没带视角信息时，沿用上次
+        st = tr.update(RawDetection(turn=1), now=t + 1.6)
+        self.assertEqual(st.phase, "planning")
+        self.assertEqual(st.battle_view, "3d")
 
 
 if __name__ == "__main__":

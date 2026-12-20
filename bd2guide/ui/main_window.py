@@ -23,12 +23,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import gamekee, icons as icon_files, roledex, store
-from ..model import Guide, RoundInfo, Stage
+from .. import gamekee, icons as icon_files, immersion as imm_core, roledex, store
+from ..model import Guide, RoundInfo, Stage, action_label
 from ..recognition import window as W
 from ..recognition.detector import Detector
 from ..recognition.tracker import Tracker, TrackerState
 from . import art, render, theme
+from .immersion import ImmersionExitBar, ImmersionOverlay
 from .widgets import (
     ActionChip,
     BoardWidget,
@@ -203,6 +204,13 @@ class GuideWindow(QWidget):
         self._dex_thread: Optional[roledex.DexRefreshThread] = None
         self._dex_syncing = False
         self._dex_progress = ""
+        # ---- 沉浸模式（把提示蒙版直接画在游戏画面上）----
+        self.immersion = False
+        self.overlay: Optional[ImmersionOverlay] = None
+        self.exit_bar: Optional[ImmersionExitBar] = None
+        self._imm_payload: Optional[dict] = None
+        self._imm_payload_key = None
+        self._imm_icon_serial = 0
 
         self._load_ui_state()
 
@@ -257,9 +265,18 @@ class GuideWindow(QWidget):
         dot.setStyleSheet(f"color:{theme.ACCENT}; font-size:12px;")
         title = QLabel("BD2 战术指南")
         title.setObjectName("appTitle")
+        self._title_dot = dot
+        self._title_label = title
         tl.addWidget(dot)
         tl.addWidget(title)
         tl.addStretch(1)
+
+        self.imm_btn = QPushButton("沉浸")
+        self.imm_btn.setObjectName("iconBtn")
+        self.imm_btn.setCheckable(True)
+        self.imm_btn.setToolTip("沉浸模式：隐藏侧边窗口，把攻略提示蒙版直接画在游戏画面上（游戏画面右上角有「退出沉浸」按钮）")
+        self.imm_btn.clicked.connect(self._on_immersion_clicked)
+        tl.addWidget(self.imm_btn)
 
         self.mode_btn = QPushButton("图例")
         self.mode_btn.setObjectName("iconBtn")
@@ -830,6 +847,7 @@ class GuideWindow(QWidget):
 
     def _on_icons_changed(self) -> None:
         self.board.update()
+        self._imm_icon_serial += 1
         if self.view == "costume":
             self._refresh_costume_card(force=True)
             return
@@ -1676,10 +1694,160 @@ class GuideWindow(QWidget):
     def _update_dock_btn(self) -> None:
         self.dock_btn.setText("解除吸附" if self.docked else "吸附游戏")
 
+    # ------------------------------------------------------ 沉浸模式（蒙版直接画在游戏画面上）
+
+    def _on_immersion_clicked(self, checked: bool) -> None:
+        if checked:
+            self._enter_immersion()
+        else:
+            self._exit_immersion()
+
+    def _enter_immersion(self) -> None:
+        self.immersion = True
+        self.imm_btn.setChecked(True)
+        if self.overlay is None:
+            self.overlay = ImmersionOverlay()
+        if self.exit_bar is None:
+            self.exit_bar = ImmersionExitBar(self._exit_immersion)
+        self._imm_payload = None
+        self._imm_payload_key = None
+        self.overlay.set_payload(None)
+        self.hide()  # 隐藏侧边指南窗口，只保留游戏画面上的蒙版 + 小退出按钮
+        self.overlay.show()
+        self.exit_bar.show()
+        self._tick_immersion(W.find_game_window())
+
+    def _exit_immersion(self) -> None:
+        if not self.immersion:
+            return
+        self.immersion = False
+        self.imm_btn.setChecked(False)
+        if self.overlay is not None:
+            self.overlay.hide()
+        if self.exit_bar is not None:
+            self.exit_bar.hide()
+        self.show()
+        self._tick_dock(force=True)
+
+    def _tick_immersion(self, info) -> None:
+        """每帧维护：蒙版层覆盖游戏客户区、退出按钮位置、蒙版内容刷新。"""
+        if not self.immersion:
+            return
+        if self.overlay is None or self.exit_bar is None:
+            return
+        if info is None or info.minimized:
+            if self.overlay.isVisible():
+                self.overlay.hide()
+            # 找不到游戏 / 游戏最小化：退出按钮固定到屏幕右上角，保证随时可退出
+            scr = QGuiApplication.primaryScreen()
+            if scr is not None:
+                avail = scr.availableGeometry()
+                tx = avail.right() - ImmersionExitBar.W - 8
+                ty = avail.top() + 8
+                if (self.exit_bar.x(), self.exit_bar.y()) != (tx, ty):
+                    self.exit_bar.move(tx, ty)
+            if not self.exit_bar.isVisible():
+                self.exit_bar.show()
+            return
+        geo = (info.client_left, info.client_top, info.client_width, info.client_height)
+        if (self.overlay.x(), self.overlay.y(),
+                self.overlay.width(), self.overlay.height()) != geo:
+            self.overlay.setGeometry(*geo)
+        if not self.overlay.isVisible():
+            self.overlay.show()
+        # 退出按钮：优先贴在游戏窗口标题栏右侧（不挡游戏内容），放不下时贴客户区右上角
+        screen = QGuiApplication.screenAt(
+            QPoint(info.client_left + info.client_width // 2, info.client_top + 8)
+        ) or QGuiApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            ex = info.client_left + info.client_width - ImmersionExitBar.W - 8
+            ey = info.client_top - ImmersionExitBar.H - 4
+            if ey < avail.top() + 2:
+                ey = info.client_top + 6
+            ex = max(avail.left() + 2, min(ex, avail.right() - ImmersionExitBar.W - 2))
+            ey = max(avail.top() + 2, ey)
+            if (self.exit_bar.x(), self.exit_bar.y()) != (ex, ey):
+                self.exit_bar.move(ex, ey)
+        if not self.exit_bar.isVisible():
+            self.exit_bar.show()
+        self._refresh_imm_payload()
+
+    def _refresh_imm_payload(self) -> None:
+        st = self.state
+        guide = self.guide
+        key = (
+            st.phase, st.stage, st.turn, st.battle_view,
+            guide.version if guide is not None else "",
+            self._imm_icon_serial,
+        )
+        if key == self._imm_payload_key:
+            return
+        self._imm_payload_key = key
+        payload = self._build_imm_payload()
+        self._imm_payload = payload
+        if self.overlay is not None:
+            self.overlay.set_payload(payload)
+
+    def _build_imm_payload(self) -> Optional[dict]:
+        """由当前追踪状态 + 攻略数据生成蒙版内容（只在回合/关卡/视角/图标变化时重建）。"""
+        st = self.state
+        guide = self.guide
+        if guide is None or st.phase != "planning" or st.turn is None or st.stage is None:
+            return None
+        stage = guide.stage(st.stage)
+        if stage is None:
+            return None
+        rnd = stage.round_for_turn(st.turn)
+        if rnd is None or (not rnd.cells and not rnd.order):
+            return None
+        view = st.battle_view if st.battle_view in ("2d", "3d") else "3d"
+
+        def icon_pm(url: str):
+            return art.ICONS.pixmap(url) if url else None
+
+        cells = []
+        for c in rnd.cells:
+            if c.kind == "empty":
+                continue
+            cells.append({
+                "row": c.row, "col": c.col, "order": c.order, "name": c.name,
+                "action_type": c.action_type, "action": action_label(c.action_type),
+                "skill": c.skill,
+                "avatar_pm": art.rounded_avatar(icon_pm(c.avatar_url), 40, 9, c.name,
+                                                dim=(c.action_type == "dead")),
+            })
+        order_items = []
+        for o in rnd.order:
+            order_items.append({
+                "order": o.order, "name": o.name, "action_type": o.action_type,
+                "action": action_label(o.action_type), "skill": o.skill, "kind": o.kind,
+                "avatar_pm": art.rounded_avatar(icon_pm(o.avatar_url), 48, 10, o.name,
+                                                dim=(o.action_type == "dead")),
+                "action_pm": art.action_pixmap(o.action_type, 24, o.skill_icon_url, o.repel_url),
+            })
+        # 确保蒙版需要的头像/图标进入下载队列（下载完会触发 _on_icons_changed 重建蒙版）
+        urls = [u for o in rnd.order for u in (o.avatar_url, o.skill_icon_url, o.repel_url) if u]
+        urls += [c.avatar_url for c in rnd.cells if c.kind != "empty" and c.avatar_url]
+        if urls:
+            self._ensure_icons(urls)
+        return {
+            "stage": stage.index,
+            "turn": rnd.turn,
+            "view": view,
+            "cells": cells,
+            "order": order_items,
+            "grid_ready": True,
+            "notice": "",
+        }
+
     def _tick_dock(self, force: bool = False) -> None:
+        info = W.find_game_window() if (self.docked or self.immersion) else None
+        if self.immersion:
+            self._tick_immersion(info)
+            return  # 沉浸模式下侧边窗口隐藏，不参与吸附
         if not self.docked:
             return
-        info = W.find_game_window()
         if info is None:
             return
         if info.minimized:
@@ -1747,10 +1915,34 @@ class GuideWindow(QWidget):
                 return True
         return super().eventFilter(obj, event)
 
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._update_title_for_width()
+
+    def _update_title_for_width(self) -> None:
+        """窄宽度（贴靠收窄时）下用短标题，给标题栏按钮腾出空间。"""
+        narrow = self.width() < 398
+        label = getattr(self, "_title_label", None)
+        if label is not None:
+            label.setText("BD2 指南" if narrow else "BD2 战术指南")
+        dot = getattr(self, "_title_dot", None)
+        if dot is not None:
+            dot.setVisible(not narrow)
+
     # ------------------------------------------------------------- 退出清理
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._dock_timer.stop()
+        if self.overlay is not None:
+            try:
+                self.overlay.close()
+            except Exception:
+                pass
+        if self.exit_bar is not None:
+            try:
+                self.exit_bar.close()
+            except Exception:
+                pass
         if self._tracker_thread is not None:
             self._tracker_thread.stop()
             self._tracker_thread.wait(2000)

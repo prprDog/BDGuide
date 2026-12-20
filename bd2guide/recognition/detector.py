@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
+from ..immersion import detect_battle_view
 from ..roledex import parse_costume_title
 from .ocr import RecOCR
 
@@ -50,6 +51,8 @@ class RawDetection:
     role_marker: bool = False
     costume_title: str = ""
     costume_level: Optional[int] = None
+    # 战斗规划画面视角："2d"（俯视网格）或 "3d"（透视场景）
+    battle_view: str = ""
     texts: dict[str, str] = field(default_factory=dict)
 
     @property
@@ -153,6 +156,8 @@ class Detector:
             turn = parse_turn(text)
             if turn is not None:
                 det.turn = turn
+                # 仅规划画面需要区分 2D/3D 视角（沉浸模式站位蒙版用）
+                det.battle_view = detect_battle_view(frame_bgr)
                 return det
 
         # 2) 关卡列表 / 选关弹窗：左上标题

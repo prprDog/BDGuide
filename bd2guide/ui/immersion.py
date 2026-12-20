@@ -66,6 +66,12 @@ class ImmersionOverlay(QWidget):
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         sx, sy = w / imm.REF_W, h / imm.REF_H
 
+        # 角色服装展示页：画简略服饰信息标签面板（不与规划画面蒙版同时出现）
+        if (payload.get("kind") or "planning") == "costume":
+            self._paint_costume_hud(p, payload, sx, sy)
+            p.end()
+            return
+
         # 1) 行动顺序提示列表（左侧竖列正下方的空白区，不遮挡游戏左列任何可交互 UI）
         order_items = payload.get("order") or []
         if order_items:
@@ -278,6 +284,105 @@ class ImmersionOverlay(QWidget):
         p.setFont(f)
         p.setPen(QColor("#ffd67a"))
         p.drawText(rect, int(Qt.AlignmentFlag.AlignCenter), _elide(fm, text, tw - 16))
+
+    # ------------------------------------------------------------------ 服装页标签
+
+    def _paint_costume_hud(self, p: QPainter, payload: dict, sx: float, sy: float) -> None:
+        """角色服装页右侧空白区的简略服饰信息标签面板（头像 + 角色·服装名 + 彩色信息 chips）。"""
+        title = str(payload.get("title") or "")
+        rows = payload.get("rows") or []
+        if not rows:
+            return
+        x0 = imm.COSTUME_PANEL["x"]
+        y0 = imm.COSTUME_PANEL["y"]
+        w = imm.COSTUME_PANEL["w"]
+        scale = max(0.85, min(1.3, (sx + sy) / 2.0))
+        pad = 14.0
+        header_h = 52.0       # 头像 + 金色小标「服装攻略」+ 角色·服装名
+        chip_h = 27.0
+        chip_gap = 7.0
+        row_gap = 7.0
+        inner_w = w - pad * 2.0
+
+        f_chip = QFont(self.font())
+        f_chip.setPixelSize(max(9, int(round(13 * scale))))
+        f_chip.setBold(True)
+        fm_chip = QFontMetrics(f_chip)
+
+        # ---- 先测量流式布局（参考坐标）：每个 chip 宽度按当前字体测量后换算回参考尺度 ----
+        placed: list[tuple[float, float, float, dict]] = []
+        flow_y = header_h
+        for row in rows:
+            cx = 0.0
+            row_used = False
+            for chip in row:
+                text = str(chip.get("text") or "")
+                if not text:
+                    continue
+                tw_ref = fm_chip.horizontalAdvance(text) / max(0.5, sx)
+                cw = min(inner_w, tw_ref + 18.0)
+                if cx > 0.0 and cx + cw > inner_w:
+                    flow_y += chip_h + row_gap
+                    cx = 0.0
+                placed.append((cx, flow_y, cw, chip))
+                cx += cw + chip_gap
+                row_used = True
+            if row_used:
+                flow_y += chip_h + row_gap
+        total_h = flow_y - row_gap + pad
+
+        # ---- 面板背景（与行动顺序列表同款深色半透明 + 金色描边）----
+        panel = QRectF(x0 * sx, y0 * sy, w * sx, total_h * sy)
+        p.setPen(QPen(QColor(242, 179, 80, 155), 1.2))
+        p.setBrush(QBrush(QColor(8, 14, 24, 208)))
+        p.drawRoundedRect(panel, 10, 10)
+
+        # ---- 头部：角色头像 + 小标 + 标题 ----
+        av_x, av_y, av_size = x0 + pad, y0 + 11.0, 34.0
+        av_pm = payload.get("avatar_pm")
+        if isinstance(av_pm, QPixmap) and not av_pm.isNull():
+            p.drawPixmap(QRectF(av_x * sx, av_y * sy, av_size * sx, av_size * sy),
+                         av_pm, QRectF(av_pm.rect()))
+        text_x = av_x + av_size + 10.0
+        text_w = max(40.0, (x0 + w - pad) - text_x)
+        f_small = QFont(self.font())
+        f_small.setPixelSize(max(9, int(round(11 * scale))))
+        f_small.setBold(True)
+        p.setFont(f_small)
+        small_rect = QRectF(text_x * sx, (y0 + 9.0) * sy, text_w * sx, 15.0 * sy)
+        p.setPen(QColor(8, 12, 20, 230))
+        p.drawText(small_rect.translated(1.0, 1.0),
+                   int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), "服装攻略")
+        p.setPen(QColor("#ffd67a"))
+        p.drawText(small_rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), "服装攻略")
+        f_title = QFont(self.font())
+        f_title.setPixelSize(max(11, int(round(16 * scale))))
+        f_title.setBold(True)
+        fm_title = QFontMetrics(f_title)
+        p.setFont(f_title)
+        title_rect = QRectF(text_x * sx, (y0 + 25.0) * sy, text_w * sx, 24.0 * sy)
+        title_txt = _elide(fm_title, title, title_rect.width())
+        p.setPen(QColor(8, 12, 20, 235))
+        p.drawText(title_rect.translated(1.2, 1.2),
+                   int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), title_txt)
+        p.setPen(QColor("#f4f8ff"))
+        p.drawText(title_rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), title_txt)
+
+        # ---- 信息 chips ----
+        p.setFont(f_chip)
+        for cx, cy, cw, chip in placed:
+            rect = QRectF((x0 + pad + cx) * sx, (y0 + cy) * sy, cw * sx, chip_h * sy)
+            bg = chip.get("bg")
+            border = chip.get("border")
+            p.setBrush(QBrush(QColor(bg) if bg else QColor(22, 32, 46, 235)))
+            if border:
+                p.setPen(QPen(QColor(border), 1.2))
+            else:
+                p.setPen(Qt.PenStyle.NoPen)
+            p.drawRoundedRect(rect, 6, 6)
+            p.setPen(QColor(chip.get("fg") or theme.TEXT))
+            txt = _elide(fm_chip, str(chip.get("text") or ""), rect.width() - 10.0)
+            p.drawText(rect, int(Qt.AlignmentFlag.AlignCenter), txt)
 
 
 class ImmersionExitBar(QWidget):

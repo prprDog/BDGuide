@@ -452,6 +452,69 @@ class TestImmersion(unittest.TestCase):
         self.assertEqual(detect_battle_view(color), "3d")
         self.assertEqual(detect_battle_view(None), "3d")
 
+    def test_costume_labels(self):
+        """服装页简略服饰信息标签：完整数据/强化档位/无评价数据/空数据四种情况。"""
+        from types import SimpleNamespace
+        from bd2guide import immersion as imm
+
+        role = SimpleNamespace(name="达非", star="5星", element="风", attack_type="魔法", role_position="输出")
+        costume = SimpleNamespace(
+            name="明月", position="", grade="T1", advice="可抽", tags=["魔兽", "会战"],
+            graduation_level="+1",
+            tiers=[
+                SimpleNamespace(label="+0", sp="5", cd="7"),
+                SimpleNamespace(label="+5", sp="4", cd="7"),
+                SimpleNamespace(label="满破满潜力", sp="3", cd="7"),
+            ],
+        )
+        # 未识别到 +N：游戏不显示 +N 即未强化(+0)，取 +0 档位 SP/CD
+        p = imm.build_costume_labels(role, costume, None)
+        self.assertIsNotNone(p)
+        self.assertEqual(p["kind"], "costume")
+        self.assertEqual(p["title"], "达非 · 明月")
+        rows = p["rows"]
+        self.assertEqual(len(rows), 4)
+        flat = [c["text"] for row in rows for c in row]
+        for txt in ("5星", "风属性", "魔法", "角色定位 输出",
+                    "梯度 T1", "抽取建议：可抽", "毕业破度 +1",
+                    "魔兽", "会战", "档位 +0", "SP 5", "CD 7回合"):
+            self.assertIn(txt, flat)
+        grade_chip = next(c for row in rows for c in row if c["text"] == "梯度 T1")
+        self.assertEqual(grade_chip["bg"], "#f2b350")
+        advice_chip = next(c for row in rows for c in row if c["text"].startswith("抽取建议"))
+        self.assertEqual(advice_chip["fg"], "#4fc9d8")
+        self.assertEqual(advice_chip["border"], "#4fc9d8")
+
+        # 识别到 +5：标题带 +5，档位取 +5 的 SP/CD
+        p5 = imm.build_costume_labels(role, costume, 5)
+        self.assertEqual(p5["title"], "达非 · 明月 +5")
+        flat5 = [c["text"] for row in p5["rows"] for c in row]
+        self.assertIn("档位 +5", flat5)
+        self.assertIn("SP 4", flat5)
+        self.assertIn("CD 7回合", flat5)
+
+        # 4★ 等无梯度/评价/标签的服装：只显示定位 + 档位 SP/CD，不显示空评价标签
+        role2 = SimpleNamespace(name="厄尔比斯", star="4星", element="暗", attack_type="魔法", role_position="输出")
+        costume2 = SimpleNamespace(
+            name="救赎之手", position="辅助", grade="", advice="", tags=[], graduation_level="",
+            tiers=[SimpleNamespace(label="+5", sp="2", cd="5")],
+        )
+        p2 = imm.build_costume_labels(role2, costume2, 5)
+        self.assertIsNotNone(p2)
+        flat2 = [c["text"] for row in p2["rows"] for c in row]
+        self.assertIn("服装定位 辅助", flat2)
+        self.assertIn("档位 +5", flat2)
+        self.assertIn("SP 2", flat2)
+        self.assertIn("CD 5回合", flat2)
+        self.assertFalse(any(t.startswith(("梯度", "抽取建议", "毕业破度")) for t in flat2))
+
+        # 缺失/完全无数据 → None（沉浸模式不显示蒙版）
+        self.assertIsNone(imm.build_costume_labels(None, costume, 5))
+        self.assertIsNone(imm.build_costume_labels(role, None, 5))
+        empty_role = SimpleNamespace(name="", star="", element="", attack_type="", role_position="")
+        empty_costume = SimpleNamespace(name="", position="", grade="", advice="", tags=[], graduation_level="", tiers=[])
+        self.assertIsNone(imm.build_costume_labels(empty_role, empty_costume, None))
+
 
 class TestTracker(unittest.TestCase):
     def test_full_flow(self):
@@ -576,6 +639,32 @@ class TestTracker(unittest.TestCase):
         st = tr.update(RawDetection(role_marker=True, costume_title="纯白圣诞"), now=t + 8.0)
         self.assertEqual(st.phase, "role_screen")
         self.assertEqual(st.costume_title, "纯白圣诞")
+
+    def test_role_live_grace(self):
+        """服装页展示标记的短宽限：容忍偶发丢帧不闪，离开页面约 1.2s 内隐藏（沉浸标签用）。"""
+        tr = Tracker()
+        t = 20000.0
+        st = tr.update(RawDetection(role_marker=True, costume_title="明月"), now=t)
+        self.assertEqual(st.phase, "role_screen")
+        self.assertTrue(st.role_live)
+        # 一帧 OCR 偶发没读到标记：短宽限内 role_live 保持 True（标签不闪烁）
+        st = tr.update(RawDetection(), now=t + 0.6)
+        self.assertEqual(st.phase, "role_screen")
+        self.assertTrue(st.role_live)
+        # 离开服装页超过短宽限：role_live 立即 False（沉浸蒙版隐藏），相位仍在 2.5s 宽限内
+        st = tr.update(RawDetection(), now=t + 1.6)
+        self.assertEqual(st.phase, "role_screen")
+        self.assertFalse(st.role_live)
+        # 再重新读到标记 → 立即恢复 True
+        st = tr.update(RawDetection(role_marker=True, costume_title="明月"), now=t + 2.0)
+        self.assertTrue(st.role_live)
+        # 无窗口时清零
+        st = tr.reset_for_no_window(now=t + 2.2)
+        self.assertFalse(st.role_live)
+        # 其它相位（规划画面）下 role_live 不生效
+        st = tr.update(RawDetection(turn=1), now=t + 3.0)
+        self.assertEqual(st.phase, "planning")
+        self.assertFalse(st.role_live)
 
     def test_battle_view_in_planning(self):
         tr = Tracker()

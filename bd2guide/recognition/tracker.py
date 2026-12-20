@@ -16,6 +16,7 @@ from .detector import RawDetection
 
 GRACE = 2.5  # 页面切换过渡的宽限时间（秒）
 BATTLE_HOLD = 120.0  # 进入战斗后保持“in tactics”上下文的最长时间（秒）
+ROLE_LIVE_GRACE = 1.2  # 服装页标记的短宽限：容忍 OCR 偶发丢帧（避免蒙版闪烁），离开页面约 1.2s 内隐藏
 
 
 @dataclass
@@ -37,6 +38,8 @@ class TrackerState:
     battle_view: str = ""
     # 当轮检测是否真的读到了 TURN 胶囊（沉浸蒙版用：一旦读不到立即消失，不等平滑宽限）
     turn_live: bool = False
+    # 近期是否检测到角色服装页标记（带短宽限；沉浸模式的服装标签据此显示/隐藏）
+    role_live: bool = False
     timestamp: float = field(default_factory=time.time)
     debug: str = ""
 
@@ -64,6 +67,7 @@ class Tracker:
         # 战斗规划画面视角
         self.battle_view = ""
         self.turn_live = False
+        self.role_live_ts: Optional[float] = None
 
     def reset_for_no_window(self, now: Optional[float] = None) -> TrackerState:
         now = now if now is not None else time.time()
@@ -81,6 +85,7 @@ class Tracker:
         self.costume_cand_count = 0
         self.battle_view = ""
         self.turn_live = False
+        self.role_live_ts = None
         self.last_signal_ts = None
         return self._state(now, stage_changed=False, turn_changed=False, entered=False)
 
@@ -101,6 +106,8 @@ class Tracker:
             costume_level=self.costume_level if in_role else None,
             battle_view=self.battle_view if self.phase == "planning" else "",
             turn_live=bool(self.turn_live and self.phase == "planning"),
+            role_live=bool(in_role and self.role_live_ts is not None
+                           and (now - self.role_live_ts) <= ROLE_LIVE_GRACE),
             timestamp=now,
             debug=debug,
         )
@@ -185,6 +192,8 @@ class Tracker:
 
         # ---- 相位 ----
         self.turn_live = det.turn is not None
+        if det.role_marker:
+            self.role_live_ts = now
         if det.turn is not None:
             self.phase = "planning"
             self.last_kind = "planning"

@@ -53,28 +53,9 @@ def _esc(text) -> str:
     return html.escape(str(text or ""))
 
 
-# 梯度颜色（T0 最强 → T2 一般）
-_GRADE_COLORS = {
-    "T0": "#e05d5d", "T0.5": "#e07b4f", "T1": "#f2b350", "T1.5": "#f2b350",
-    "T2": "#6aaef5", "T2.5": "#6aaef5", "T3": "#8ea2bc",
-}
-
-
+# 梯度颜色（T0 最强 → T2 一般；与沉浸模式服装页标签共用同一套规则）
 def _grade_color(grade: str) -> str:
-    g = (grade or "").strip().upper()
-    if g in _GRADE_COLORS:
-        return _GRADE_COLORS[g]
-    try:
-        val = float(g.lstrip("T"))
-        if val <= 0.5:
-            return "#e05d5d"
-        if val <= 1.0:
-            return "#e07b4f"
-        if val <= 1.5:
-            return "#f2b350"
-        return "#6aaef5"
-    except Exception:
-        return theme.MUTED
+    return imm_core.grade_color(grade)
 
 UI_STATE_FILE = store.DATA_DIR / "ui_state.json"
 
@@ -1822,9 +1803,11 @@ class GuideWindow(QWidget):
             if self.overlay.isVisible():
                 self.overlay.hide()
         else:
-            # 激活快速角标跟踪线程（拖动镜头时实时跟随格子）；线程按 payload 的视角工作
+            # 仅规划画面格子蒙版需要快速角标跟踪线程（拖动镜头时实时跟随格子）；
+            # 服装页标签是静态信息面板，不启动截图跟踪
+            is_grid = self._imm_payload.get("kind") != "costume"
             gt.current_view = self._imm_payload.get("view") or "3d"
-            gt.fast_active = True
+            gt.fast_active = is_grid
             if not self.overlay.isVisible():
                 self.overlay.show()
             # 把蒙版层插在游戏窗口正上方的 z-order 位置（不用 always-on-top）：
@@ -1897,8 +1880,11 @@ class GuideWindow(QWidget):
     def _refresh_imm_payload(self) -> None:
         st = self.state
         guide = self.guide
+        dex = self.dex
         key = (
             st.phase, st.stage, st.turn, st.battle_view, st.turn_live,
+            st.costume_title, st.costume_level, st.role_live,
+            (dex.synced_at, len(dex.roles)) if dex is not None else ("", 0),
             guide.version if guide is not None else "",
             self._imm_icon_serial,
         )
@@ -1915,21 +1901,45 @@ class GuideWindow(QWidget):
             self._imm_payload_key = key
             self._imm_payload = self._build_imm_payload()
             self._imm_lattice_sig = sig
-            if self._imm_payload is not None:
+            if self._imm_payload is not None and self._imm_payload.get("kind") != "costume":
                 self._imm_payload["lattice"] = lat
             if self.overlay is not None:
                 self.overlay.set_payload(self._imm_payload)
             return
         # 同一回合内格子跟踪持续更新（拖动画面/慢通道精修）→ 轻量刷新蒙版里的格点表
-        if self._imm_payload is not None and sig != self._imm_lattice_sig:
+        if self._imm_payload is not None and self._imm_payload.get("kind") != "costume" \
+                and sig != self._imm_lattice_sig:
             self._imm_lattice_sig = sig
             self._imm_payload["lattice"] = lat
             if self.overlay is not None:
                 self.overlay.set_payload(self._imm_payload)
 
-    def _build_imm_payload(self) -> Optional[dict]:
-        """由当前追踪状态 + 攻略数据生成蒙版内容（只在回合/关卡/视角/图标变化时重建）。"""
+    def _build_costume_imm_payload(self) -> Optional[dict]:
+        """沉浸模式角色服装页：生成右栏空白区的简略服饰信息标签 payload。"""
         st = self.state
+        dex = self.dex
+        if dex is None:
+            return None
+        raw_title = (st.costume_title or "").strip()
+        res = roledex.resolve_costume(dex, raw_title, level=st.costume_level) if raw_title else None
+        if res is None:
+            return None
+        role, costume, lv = res
+        payload = imm_core.build_costume_labels(role, costume, lv)
+        if payload is None:
+            return None
+        if role.avatar_url:
+            self._ensure_icons([role.avatar_url])
+        payload["avatar_pm"] = art.rounded_avatar(
+            art.ICONS.pixmap(role.avatar_url), 40, 9, role.name)
+        return payload
+
+    def _build_imm_payload(self) -> Optional[dict]:
+        """由当前追踪状态 + 攻略数据生成蒙版内容（只在回合/关卡/视角/图标/服装变化时重建）。"""
+        st = self.state
+        # 角色服装展示页：右侧空白区简略服饰信息标签（未匹配/无数据返回 None → 不显示蒙版）
+        if st.phase == "role_screen" and st.role_live:
+            return self._build_costume_imm_payload()
         guide = self.guide
         if guide is None or st.phase != "planning" or not st.turn_live \
                 or st.turn is None or st.stage is None:
@@ -1971,6 +1981,7 @@ class GuideWindow(QWidget):
         if urls:
             self._ensure_icons(urls)
         return {
+            "kind": "planning",
             "stage": stage.index,
             "turn": rnd.turn,
             "view": view,

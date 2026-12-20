@@ -751,4 +751,146 @@ class GridTrackState:
 GRID_TRACK = GridTrackState()
 
 
+# --------------------------------------------------------------------------- #
+# 沉浸模式：角色服装页简略服饰信息标签（攻略评价 / 定位 / 当前档位 SP·CD）
+# --------------------------------------------------------------------------- #
+
+# 标签面板位置（参考坐标）：服装页右栏技能说明/范围框下方的空白区，不遮挡立绘与按钮
+COSTUME_PANEL = {"x": 1340.0, "y": 590.0, "w": 420.0}
+
+_GRADE_COLORS = {
+    "T0": "#e05d5d", "T0.5": "#e07b4f", "T1": "#f2b350", "T1.5": "#f2b350",
+    "T2": "#6aaef5", "T2.5": "#6aaef5", "T3": "#8ea2bc",
+}
+_ADVICE_COLORS = {
+    "必抽": "#e05d5d", "建议抽": "#f2b350", "可抽": "#4fc9d8",
+    "慎抽": "#c8a66a", "不抽": "#8ea2bc",
+}
+
+
+def grade_color(grade: str) -> str:
+    """梯度标签底色（T0 最强 → T2 一般；与侧边服装卡片配色一致）。"""
+    g = (grade or "").strip().upper()
+    if g in _GRADE_COLORS:
+        return _GRADE_COLORS[g]
+    try:
+        val = float(g.lstrip("T"))
+        if val <= 0.5:
+            return "#e05d5d"
+        if val <= 1.0:
+            return "#e07b4f"
+        if val <= 1.5:
+            return "#f2b350"
+        return "#6aaef5"
+    except Exception:
+        return "#8ea2bc"
+
+
+def advice_color(advice: str) -> str:
+    """抽取建议标签的文字/描边颜色（与侧边服装卡片一致；未知建议用金色）。"""
+    return _ADVICE_COLORS.get((advice or "").strip(), "#f2b350")
+
+
+def _chip(text: str, *, bg: Optional[str] = None, fg: str = "#cfdcee",
+          border: Optional[str] = None) -> dict:
+    chip: dict = {"text": str(text), "fg": fg}
+    if bg:
+        chip["bg"] = bg
+    if border:
+        chip["border"] = border
+    return chip
+
+
+def build_costume_labels(role, costume, level: Optional[int]) -> Optional[dict]:
+    """生成沉浸模式角色服装页的简略服饰信息标签 payload（供蒙版层绘制）。
+
+    包含（有数据才显示）：
+    - 角色属性 / 服装定位：星级、属性、攻击类型、角色定位、服装定位；
+    - 攻略评价：梯度（彩色底）、抽取建议（描边彩色）、毕业破度；
+    - 强度标签（最多 3 个）；
+    - 当前强化档位对应的 SP / CD（识别到 +N 用 +N；游戏未显示 +N 视为 +0）。
+    role/costume 缺失或没有任何可展示信息时返回 None（沉浸蒙版不显示）。
+    """
+    if role is None or costume is None:
+        return None
+    lv = level
+    role_name = str(getattr(role, "name", "") or "").strip()
+    c_name = str(getattr(costume, "name", "") or "").strip()
+    title = " · ".join([b for b in (role_name, c_name) if b]) or "服装攻略"
+    if lv is not None:
+        title += f" +{lv}"
+    rows: list[list[dict]] = []
+
+    # 1) 角色属性 / 服装定位
+    attr: list[dict] = []
+    star = str(getattr(role, "star", "") or "").strip()
+    if star:
+        attr.append(_chip(star, bg="#16202e", fg="#cfdcee", border="#2a3d55"))
+    element = str(getattr(role, "element", "") or "").strip()
+    if element:
+        el_txt = element if element.endswith("属性") else f"{element}属性"
+        attr.append(_chip(el_txt, bg="#16202e", fg="#cfdcee", border="#2a3d55"))
+    attack_type = str(getattr(role, "attack_type", "") or "").strip()
+    if attack_type:
+        attr.append(_chip(attack_type, bg="#16202e", fg="#cfdcee", border="#2a3d55"))
+    role_pos = str(getattr(role, "role_position", "") or "").strip()
+    if role_pos:
+        attr.append(_chip(f"角色定位 {role_pos}", bg="#16202e", fg="#cfdcee", border="#2a3d55"))
+    costume_pos = str(getattr(costume, "position", "") or "").strip()
+    if costume_pos:
+        attr.append(_chip(f"服装定位 {costume_pos}", bg="#16202e", fg="#cfdcee", border="#2a3d55"))
+    if attr:
+        rows.append(attr)
+
+    # 2) 攻略评价：梯度 / 抽取建议 / 毕业破度
+    evals: list[dict] = []
+    grade = str(getattr(costume, "grade", "") or "").strip()
+    if grade:
+        evals.append(_chip(f"梯度 {grade}", bg=grade_color(grade), fg="#1b1206"))
+    advice = str(getattr(costume, "advice", "") or "").strip()
+    if advice:
+        col = advice_color(advice)
+        evals.append(_chip(f"抽取建议：{advice}", bg="#1c2739", fg=col, border=col))
+    grad = str(getattr(costume, "graduation_level", "") or "").strip()
+    if grad:
+        evals.append(_chip(f"毕业破度 {grad}", bg="#16202e", fg="#e6edf7", border="#33465f"))
+    if evals:
+        rows.append(evals)
+
+    # 3) 强度标签（最多 3 个）
+    tags = [str(t).strip() for t in (getattr(costume, "tags", None) or []) if str(t).strip()]
+    if tags:
+        rows.append([_chip(t, bg="#16283f", fg="#7fb4ff", border="#2a4a72") for t in tags[:3]])
+
+    # 4) 当前强化档位对应的 SP / CD
+    tiers = list(getattr(costume, "tiers", None) or [])
+    tier = None
+    tier_label = ""
+    if tiers:
+        labels = [str(getattr(t, "label", "") or "") for t in tiers]
+        if lv is not None and f"+{lv}" in labels:
+            tier_label = f"+{lv}"
+        elif lv is None and "+0" in labels:
+            tier_label = "+0"  # 游戏左上角不显示 +N 即未强化（+0）
+        elif "满破满潜力" in labels:
+            tier_label = "满破满潜力"
+        elif labels:
+            tier_label = labels[0]
+        tier = next((t for t in tiers if str(getattr(t, "label", "") or "") == tier_label), None)
+    if tier is not None:
+        sp = str(getattr(tier, "sp", "") or "").strip()
+        cd = str(getattr(tier, "cd", "") or "").strip()
+        if sp or cd:
+            skill_row = [_chip(f"档位 {tier_label}", bg="#16202e", fg="#ffd67a", border="#33465f")]
+            if sp:
+                skill_row.append(_chip(f"SP {sp}", bg="#16202e", fg="#7fe0ee", border="#33465f"))
+            if cd:
+                skill_row.append(_chip(f"CD {cd}回合", bg="#16202e", fg="#ffbe6b", border="#33465f"))
+            rows.append(skill_row)
+
+    if not rows:
+        return None
+    return {"kind": "costume", "title": title, "rows": rows}
+
+
 

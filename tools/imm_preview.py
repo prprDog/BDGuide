@@ -16,10 +16,25 @@ from PySide6.QtGui import QImage  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 from PIL import Image  # noqa: E402
 
-from bd2guide import store  # noqa: E402
+from bd2guide import immersion as imm_core, roledex, store  # noqa: E402
 from bd2guide.model import action_label  # noqa: E402
 from bd2guide.ui import art  # noqa: E402
 from bd2guide.ui.immersion import ImmersionOverlay  # noqa: E402
+
+
+def build_costume_payload(dex, title: str, level):
+    """角色服装页简略标签 payload（与主窗口 _build_costume_imm_payload 一致）。"""
+    if dex is None:
+        return None
+    res = roledex.resolve_costume(dex, title, level=level)
+    if res is None:
+        return None
+    role, costume, lv = res
+    payload = imm_core.build_costume_labels(role, costume, lv)
+    if payload is None:
+        return None
+    payload["avatar_pm"] = art.rounded_avatar(art.ICONS.pixmap(role.avatar_url), 40, 9, role.name)
+    return payload
 
 
 def build_payload(guide, stage_idx: int, turn: int, view: str):
@@ -75,6 +90,36 @@ def main() -> int:
             print("跳过（缺少背景截图）:", bg_name)
             continue
         payload = build_payload(guide, stage_idx, turn, view)
+        overlay = ImmersionOverlay()
+        overlay.set_payload(payload)
+        bg = Image.open(bg_path).convert("RGBA")
+        overlay.resize(bg.width, bg.height)
+        canvas = QImage(bg.width, bg.height, QImage.Format.Format_ARGB32_Premultiplied)
+        canvas.fill(Qt.GlobalColor.transparent)
+        overlay.render(canvas)
+        overlay.set_payload(None)
+        tmp = samples / "_imm_layer_tmp.png"
+        canvas.save(str(tmp))
+        layer = Image.open(tmp).convert("RGBA")
+        out = Image.alpha_composite(bg, layer).convert("RGB")
+        out.save(samples / out_name)
+        print("saved", samples / out_name)
+    # 角色服装展示页：简略服饰信息标签预览
+    dex = roledex.load_dex()
+    costume_jobs = [
+        ("imm_preview_costume_mingyue.png", "char_10_costume4.png", "明月", None),
+        ("imm_preview_costume_redemption.png", "char_03_costume.png", "救赎之手", 5),
+        ("imm_preview_costume_summer.png", "char_09_costume3.png", "暑假", 5),
+    ]
+    for out_name, bg_name, title, level in costume_jobs:
+        bg_path = samples / bg_name
+        if not bg_path.exists():
+            print("跳过（缺少背景截图）:", bg_name)
+            continue
+        payload = build_costume_payload(dex, title, level)
+        if payload is None:
+            print("跳过（未匹配服装/无图鉴数据）:", title)
+            continue
         overlay = ImmersionOverlay()
         overlay.set_payload(payload)
         bg = Image.open(bg_path).convert("RGBA")

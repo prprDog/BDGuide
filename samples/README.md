@@ -20,7 +20,8 @@
 | `e2e_costume_*.png` | 服装攻略实机联调（自动识别/换服装/手动/恢复） | 404×850 |
 | `imm3d_s1..s9.png` | 9 关 3D 规划画面（沉浸模式 3D 通用格点标定用） | 1837×1037 |
 | `imm_plan_2d.png`、`imm_stage2_2d.png` | 2D 俯视网格规划画面（2D 标定与视角判别样本） | 1837×1037 |
-| `imm_preview_*.png` | `tools/imm_preview.py` 生成的沉浸蒙版叠加预览 | 1837×1037 |
+| `imm_preview_*.png` | `tools/imm_preview.py` 生成的沉浸蒙版叠加预览（`imm_preview_costume_*.png` 为服装页简略标签预览） | 1837×1037 / 2047×1155 |
+| `role_app*.png`、`role_imm*.png`、`role_cur*.png` | 角色服装页沉浸标签实机联调截图（专家/忠直管家切换、信息页隐藏恢复） | 420×850 / 1885×1108 |
 | `imm_live_full*.png` | 沉浸模式实机全屏截图（含点击穿透切 2D 视角） | 2560×1440 |
 | `imm2d_game0.png`、`imm2d_game_now.png` | 2D 默认机位 / 拖动后（+26px）纯净游戏帧（内置模板生成与锚点验证） | 1837×1037 |
 | `drag3_0..2.png`、`drag_plan0..5*.png` | 3D 默认机位 / 鼠标拖动后 / 2D 拖动前后样本（跟踪算法验证） | 1837×1037 |

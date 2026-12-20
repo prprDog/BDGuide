@@ -48,31 +48,29 @@ _P3D_CLIENT = [
 _P3D = [[(x * _SX, y * _SY) for x, y in row] for row in _P3D_CLIENT]
 
 # --------------------------------------------------------------------------- #
-# 左侧竖列（角色头像 / 行动顺序列）槽位几何（参考坐标）
+# 行动顺序提示列表（沉浸模式左侧蒙版）
 # --------------------------------------------------------------------------- #
-# 客户端 1837×1037 下：头像区域 x 88..176，第 1 行顶 y=112，行距 84.5，头像高 72
-ROSTER = {
-    "avatar_x0": 88.0 * _SX,
-    "avatar_x1": 176.0 * _SX,
-    "row_y0": 112.0 * _SY,
-    "row_step": 84.5 * _SY,
-    "avatar_h": 72.0 * _SY,
-    "panel_x0": 190.0 * _SX,   # 头像右侧的提示条
-    "panel_x1": 604.0 * _SX,
+# 不再覆盖游戏左侧竖列（头像 / 顺序箭头 / HP 等可交互区域），而是放在竖列正下方的
+# 左侧空白区：紧凑的「① 头像 名字 操作图标 技能名」行，不挡任何游戏 UI 控件。
+ROSTER_LIST = {
+    "x0": 10.0,
+    "x1": 388.0,
+    "y0": 566.0,
+    "row_h": 42.0,
+    "row_gap": 5.0,
 }
 
 
-def roster_row_rect(slot_index: int) -> tuple[float, float, float, float]:
-    """左侧竖列第 slot_index（0 基）行的头像矩形 (x0, y0, x1, y1)（参考坐标）。"""
-    y0 = ROSTER["row_y0"] + ROSTER["row_step"] * slot_index
-    return ROSTER["avatar_x0"], y0, ROSTER["avatar_x1"], y0 + ROSTER["avatar_h"]
+def roster_list_row_rect(slot_index: int) -> tuple[float, float, float, float]:
+    """行动顺序提示列表第 slot_index（0 基）行的矩形 (x0, y0, x1, y1)（参考坐标）。"""
+    y0 = ROSTER_LIST["y0"] + slot_index * (ROSTER_LIST["row_h"] + ROSTER_LIST["row_gap"])
+    return ROSTER_LIST["x0"], y0, ROSTER_LIST["x1"], y0 + ROSTER_LIST["row_h"]
 
 
-def roster_panel_rect(slot_index: int) -> tuple[float, float, float, float]:
-    """左侧竖列第 slot_index（0 基）行的提示蒙版条矩形 (x0, y0, x1, y1)（参考坐标）。"""
-    y0 = ROSTER["row_y0"] + ROSTER["row_step"] * slot_index
-    pad = 5.0 * _SY
-    return ROSTER["panel_x0"], y0 - pad, ROSTER["panel_x1"], y0 + ROSTER["avatar_h"] + pad
+def roster_list_header_rect() -> tuple[float, float, float, float]:
+    """列表标题 “行动顺序” 的矩形（参考坐标）。"""
+    x0, y0, x1, _y1 = roster_list_row_rect(0)
+    return x0 + 4.0, y0 - 20.0, x1, y0 - 3.0
 
 
 # --------------------------------------------------------------------------- #
@@ -155,20 +153,4 @@ def cell_scale(view: str, row: int, col: int) -> float:
     return float(max(0.55, min(1.15, min(top_w / ref_w, left_h / ref_h))))
 
 
-# --------------------------------------------------------------------------- #
-# 可选：左侧竖列头像与攻略行动顺序的粗匹配（当前版本仅作为信息保留，不参与绘制）
-# --------------------------------------------------------------------------- #
 
-def roster_slot_avatar_crop(frame_bgr, slot_index: int, ref_w: float = REF_W, ref_h: float = REF_H):
-    """按槽位几何从截图里裁出头像区域（返回 BGR 裁剪；框外返回 None）。"""
-    if frame_bgr is None:
-        return None
-    h, w = frame_bgr.shape[:2]
-    x0, y0, x1, y1 = roster_row_rect(slot_index)
-    sx, sy = w / float(ref_w), h / float(ref_h)
-    ax0, ay0, ax1, ay1 = int(x0 * sx), int(y0 * sy), int(x1 * sx), int(y1 * sy)
-    ax0, ay0 = max(0, ax0), max(0, ay0)
-    ax1, ay1 = min(w, ax1), min(h, ay1)
-    if ax1 - ax0 < 8 or ay1 - ay0 < 8:
-        return None
-    return frame_bgr[ay0:ay1, ax0:ax1]

@@ -35,6 +35,8 @@ class TrackerState:
     costume_level: Optional[int] = None
     # 战斗规划画面视角（phase == "planning" 时有效）："2d" / "3d"
     battle_view: str = ""
+    # 当轮检测是否真的读到了 TURN 胶囊（沉浸蒙版用：一旦读不到立即消失，不等平滑宽限）
+    turn_live: bool = False
     timestamp: float = field(default_factory=time.time)
     debug: str = ""
 
@@ -61,6 +63,7 @@ class Tracker:
         self.costume_cand_count = 0
         # 战斗规划画面视角
         self.battle_view = ""
+        self.turn_live = False
 
     def reset_for_no_window(self, now: Optional[float] = None) -> TrackerState:
         now = now if now is not None else time.time()
@@ -77,6 +80,7 @@ class Tracker:
         self.costume_cand = None
         self.costume_cand_count = 0
         self.battle_view = ""
+        self.turn_live = False
         self.last_signal_ts = None
         return self._state(now, stage_changed=False, turn_changed=False, entered=False)
 
@@ -96,6 +100,7 @@ class Tracker:
             costume_title=self.costume_title if in_role else "",
             costume_level=self.costume_level if in_role else None,
             battle_view=self.battle_view if self.phase == "planning" else "",
+            turn_live=bool(self.turn_live and self.phase == "planning"),
             timestamp=now,
             debug=debug,
         )
@@ -179,6 +184,7 @@ class Tracker:
             self.costume_cand_count = 0
 
         # ---- 相位 ----
+        self.turn_live = det.turn is not None
         if det.turn is not None:
             self.phase = "planning"
             self.last_kind = "planning"

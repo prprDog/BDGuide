@@ -395,13 +395,17 @@ class TestImmersion(unittest.TestCase):
 
     def test_roster_geometry(self):
         from bd2guide import immersion as imm
-        x0, y0, x1, y1 = imm.roster_row_rect(0)
-        x0b, y0b, x1b, y1b = imm.roster_row_rect(1)
-        self.assertAlmostEqual(y0b - y0, 84.5 * 1080 / 1037, places=3)
+        x0, y0, x1, y1 = imm.roster_list_row_rect(0)
+        x0b, y0b, x1b, y1b = imm.roster_list_row_rect(1)
+        self.assertAlmostEqual(y0b - y0, 42.0 + 5.0, places=3)
         self.assertLess(x0, x1)
-        px0, py0, px1, py1 = imm.roster_panel_rect(0)
-        self.assertGreater(px0, x1)  # 提示条在头像右侧
-        self.assertLess(px0, px1)
+        # 列表在左侧竖列（5 行头像最低约 y=556）下方，不覆盖头像/顺序按钮区域
+        self.assertGreaterEqual(y0, 560.0)
+        # 列表底端仍高于左下“更换/更换顺序”按钮区域
+        self.assertLess(imm.roster_list_row_rect(3)[3], 800.0)
+        hx0, hy0, hx1, hy1 = imm.roster_list_header_rect()
+        self.assertLess(hy1, y0)
+        self.assertGreaterEqual(hy0, 520.0)
 
     def test_detect_battle_view(self):
         import numpy as np
@@ -545,16 +549,25 @@ class TestTracker(unittest.TestCase):
         st = tr.update(RawDetection(turn=1, battle_view="2d"), now=t + 0.4)
         self.assertEqual(st.phase, "planning")
         self.assertEqual(st.battle_view, "2d")
+        self.assertTrue(st.turn_live)
+        # 当轮没读到 TURN（如刚点了 BATTLE 进入战斗）：相位仍在宽限期内保持 planning，
+        # 但 turn_live 立即为 False → 沉浸蒙版立刻消失
+        st = tr.update(RawDetection(), now=t + 0.7)
+        self.assertEqual(st.phase, "planning")
+        self.assertFalse(st.turn_live)
         st = tr.update(RawDetection(turn=1, battle_view="3d"), now=t + 0.8)
+        self.assertTrue(st.turn_live)
         self.assertEqual(st.battle_view, "3d")
-        # 离开规划画面后不再暴露 battle_view
+        # 离开规划画面后不再暴露 battle_view / turn_live
         st = tr.update(RawDetection(title_seen=True), now=t + 1.2)
         self.assertEqual(st.phase, "stage_list")
         self.assertEqual(st.battle_view, "")
+        self.assertFalse(st.turn_live)
         # 回到规划画面且没带视角信息时，沿用上次
         st = tr.update(RawDetection(turn=1), now=t + 1.6)
         self.assertEqual(st.phase, "planning")
         self.assertEqual(st.battle_view, "3d")
+        self.assertTrue(st.turn_live)
 
 
 if __name__ == "__main__":

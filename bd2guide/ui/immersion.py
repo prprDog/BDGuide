@@ -31,9 +31,10 @@ class ImmersionOverlay(QWidget):
 
     def __init__(self) -> None:
         super().__init__()
+        # 注意：不用 WindowStaysOnTopHint——蒙版层由主窗口用 SetWindowPos 插在游戏窗口正上方
+        # 的 z-order 位置，这样其它程序窗口盖住游戏时也会正常盖住蒙版，不会画到别的窗口上。
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
             | Qt.WindowType.WindowTransparentForInput
         )
@@ -65,8 +66,11 @@ class ImmersionOverlay(QWidget):
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         sx, sy = w / imm.REF_W, h / imm.REF_H
 
-        # 1) 左侧竖列：角色行动顺序 / 操作提示蒙版
-        for i, item in enumerate(payload.get("order") or []):
+        # 1) 行动顺序提示列表（左侧竖列正下方的空白区，不遮挡游戏左列任何可交互 UI）
+        order_items = payload.get("order") or []
+        if order_items:
+            self._paint_roster_header(p, sx, sy)
+        for i, item in enumerate(order_items):
             self._paint_roster_slot(p, item, i, sx, sy)
 
         # 2) 战场格子：人物站位蒙版（2D / 3D 使用各自的格子几何）
@@ -81,25 +85,41 @@ class ImmersionOverlay(QWidget):
             self._paint_notice(p, notice, sx, sy)
         p.end()
 
+    def _paint_roster_header(self, p: QPainter, sx: float, sy: float) -> None:
+        x0, y0, x1, y1 = imm.roster_list_header_rect()
+        f = QFont(self.font())
+        f.setPixelSize(11)
+        f.setBold(True)
+        rect = QRectF(x0 * sx, y0 * sy, (x1 - x0) * sx, (y1 - y0) * sy)
+        text = "行动顺序（建议按此顺序释放/行动）"
+        fm = QFontMetrics(f)
+        p.setFont(f)
+        p.setPen(QColor(8, 12, 20, 230))
+        p.drawText(rect.translated(1.0, 1.0),
+                   int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), text)
+        p.setPen(QColor("#ffd67a"))
+        p.drawText(rect, int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+                   _elide(fm, text, rect.width()))
+
     def _paint_roster_slot(self, p: QPainter, item: dict, i: int, sx: float, sy: float) -> None:
-        # --- 半透明提示条（位于左侧竖列头像右边）---
-        x0, y0, x1, y1 = imm.roster_panel_rect(i)
+        # --- 紧凑提示行（位于左侧竖列正下方空白区，不遮挡头像/顺序箭头/HP/按钮等游戏 UI）---
+        x0, y0, x1, y1 = imm.roster_list_row_rect(i)
         panel = QRectF(x0 * sx, y0 * sy, (x1 - x0) * sx, (y1 - y0) * sy)
-        p.setPen(QPen(QColor(242, 179, 80, 175), 1.4))
-        p.setBrush(QBrush(QColor(8, 14, 24, 214)))
-        p.drawRoundedRect(panel, 9, 9)
+        p.setPen(QPen(QColor(242, 179, 80, 150), 1.2))
+        p.setBrush(QBrush(QColor(8, 14, 24, 200)))
+        p.drawRoundedRect(panel, 8, 8)
 
         cy = (y0 + y1) / 2.0
         order_num = str(item.get("order", i + 1))
 
-        # --- 面板内：序号圆 ---
-        ccx, r_small = x0 + 23.0, 13.5
+        # --- 序号圆 ---
+        ccx, r_small = x0 + 20.0, 12.0
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(QColor(theme.ACCENT)))
         p.drawEllipse(QRectF((ccx - r_small) * sx, (cy - r_small) * sy,
                              2 * r_small * sx, 2 * r_small * sy))
         sf = QFont(self.font())
-        sf.setPixelSize(15)
+        sf.setPixelSize(14)
         sf.setBold(True)
         p.setFont(sf)
         p.setPen(QColor("#231707"))
@@ -109,8 +129,8 @@ class ImmersionOverlay(QWidget):
 
         # --- wiki 头像 ---
         av_pm: Optional[QPixmap] = item.get("avatar_pm")
-        av_size = 46.0
-        ax = x0 + 42.0
+        av_size = 32.0
+        ax = x0 + 40.0
         ay = cy - av_size / 2.0
         if av_pm is not None and not av_pm.isNull():
             p.drawPixmap(QRectF(ax * sx, ay * sy, av_size * sx, av_size * sy),
@@ -118,28 +138,29 @@ class ImmersionOverlay(QWidget):
 
         # --- 名字 ---
         nf = QFont(self.font())
-        nf.setPixelSize(15)
+        nf.setPixelSize(14)
         nf.setBold(True)
         p.setFont(nf)
         fm = QFontMetrics(nf)
         name = str(item.get("name") or "")
-        nx, nw = x0 + 98.0, 100.0
+        nx, nw = x0 + 80.0, 84.0
         p.setPen(QColor(theme.TEXT))
-        p.drawText(QRectF(nx * sx, (cy - 11) * sy, nw * sx, 22 * sy),
+        p.drawText(QRectF(nx * sx, (cy - 10) * sy, nw * sx, 20 * sy),
                    int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
                    _elide(fm, name, nw * sx))
 
         # --- 操作图标 ---
         apm: Optional[QPixmap] = item.get("action_pm")
-        ic_size = 24.0
-        ix = x0 + 202.0
+        ic_size = 22.0
+        ix = x0 + 168.0
         iy = cy - ic_size / 2.0
         if apm is not None and not apm.isNull():
             p.drawPixmap(QRectF(ix * sx, iy * sy, ic_size * sx, ic_size * sy),
                          apm, QRectF(apm.rect()))
 
         # --- 操作文字：彩色操作类型 + 技能名 ---
-        tx, tw = x0 + 232.0, (x1 - 8.0) - (x0 + 232.0)
+        tx = x0 + 196.0
+        tw = (x1 - 8.0) - tx
         af = QFont(self.font())
         af.setPixelSize(12)
         af.setBold(True)
@@ -155,7 +176,7 @@ class ImmersionOverlay(QWidget):
         skill = str(item.get("skill") or "")
         if skill and aw < tw - 20:
             mf = QFont(self.font())
-            mf.setPixelSize(12)
+            mf.setPixelSize(11)
             p.setFont(mf)
             fmm = QFontMetrics(mf)
             p.setPen(QColor("#c7d6ea"))

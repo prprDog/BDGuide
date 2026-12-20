@@ -1,6 +1,7 @@
 """主窗口：挂载在游戏窗口旁的战术教材指南面板。"""
 from __future__ import annotations
 
+import ctypes
 import datetime as _dt
 import json
 import threading
@@ -1753,8 +1754,18 @@ class GuideWindow(QWidget):
         if (self.overlay.x(), self.overlay.y(),
                 self.overlay.width(), self.overlay.height()) != geo:
             self.overlay.setGeometry(*geo)
-        if not self.overlay.isVisible():
-            self.overlay.show()
+        # 先刷新蒙版内容：当轮没检测到规划画面（如已点 BATTLE 进入战斗 / 切走页面）时
+        # 立即清空并隐藏蒙版层，不再等状态平滑的 2.5s 宽限期
+        self._refresh_imm_payload()
+        if self._imm_payload is None:
+            if self.overlay.isVisible():
+                self.overlay.hide()
+        else:
+            if not self.overlay.isVisible():
+                self.overlay.show()
+            # 把蒙版层插在游戏窗口正上方的 z-order 位置（不用 always-on-top）：
+            # 其它程序窗口盖住游戏时会自然盖住蒙版，不会画到别的窗口上面
+            self._place_overlay_above_game(info)
         # 退出按钮：优先贴在游戏窗口标题栏右侧（不挡游戏内容），放不下时贴客户区右上角
         screen = QGuiApplication.screenAt(
             QPoint(info.client_left + info.client_width // 2, info.client_top + 8)
@@ -1771,13 +1782,50 @@ class GuideWindow(QWidget):
                 self.exit_bar.move(ex, ey)
         if not self.exit_bar.isVisible():
             self.exit_bar.show()
-        self._refresh_imm_payload()
+
+    def _place_overlay_above_game(self, info) -> None:
+        """用 Win32 SetWindowPos 把蒙版层紧插在游戏窗口正上方的 z-order 位置。
+
+        注意 hWndInsertAfter 的语义是“排在这个窗口之后（其下方）”，所以要让蒙版层位于游戏
+        之上、且仍在任何盖住游戏的其它窗口之下，应插入到“游戏窗口正上方那个窗口”的后面。
+        不使用 always-on-top：别的程序窗口激活/盖到游戏上时自然会连蒙版一起盖住。
+        """
+        if self.overlay is None or info is None:
+            return
+        try:
+            u = ctypes.windll.user32
+            u.GetWindow.restype = ctypes.c_void_p
+            u.GetWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            hwnd_overlay = int(self.overlay.winId())
+            hwnd_game = int(info.hwnd)
+            GW_HWNDPREV = 3
+            GWL_EXSTYLE = -20
+            WS_EX_TOPMOST = 0x00000008
+            prev = u.GetWindow(ctypes.c_void_p(hwnd_game), GW_HWNDPREV)
+            prev_hwnd = int(prev) if prev else 0
+            if prev_hwnd == hwnd_overlay:
+                return  # 已经紧贴在游戏窗口正上方
+            if not prev_hwnd or (u.GetWindowLongW(ctypes.c_void_p(prev_hwnd), GWL_EXSTYLE) & WS_EX_TOPMOST):
+                insert_after = None  # HWND_TOP：放到普通窗口层最顶（仍在所有置顶窗口之下）
+            else:
+                insert_after = prev_hwnd
+            SWP_NOSIZE = 0x0001
+            SWP_NOMOVE = 0x0002
+            SWP_NOACTIVATE = 0x0010
+            u.SetWindowPos(
+                ctypes.c_void_p(hwnd_overlay),
+                ctypes.c_void_p(insert_after) if insert_after else None,
+                0, 0, 0, 0,
+                SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+            )
+        except Exception:
+            pass
 
     def _refresh_imm_payload(self) -> None:
         st = self.state
         guide = self.guide
         key = (
-            st.phase, st.stage, st.turn, st.battle_view,
+            st.phase, st.stage, st.turn, st.battle_view, st.turn_live,
             guide.version if guide is not None else "",
             self._imm_icon_serial,
         )
@@ -1793,7 +1841,8 @@ class GuideWindow(QWidget):
         """由当前追踪状态 + 攻略数据生成蒙版内容（只在回合/关卡/视角/图标变化时重建）。"""
         st = self.state
         guide = self.guide
-        if guide is None or st.phase != "planning" or st.turn is None or st.stage is None:
+        if guide is None or st.phase != "planning" or not st.turn_live \
+                or st.turn is None or st.stage is None:
             return None
         stage = guide.stage(st.stage)
         if stage is None:

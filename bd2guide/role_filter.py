@@ -18,7 +18,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from .immersion import REF_H, REF_W
+from .immersion import REF_H, REF_W, phase_correlate
 
 # --------------------------------------------------------------------------- #
 # 几何常量（参考坐标 1920×1080）
@@ -577,7 +577,7 @@ GRID_SCROLL = {
     "min_dy": 0.3,          # 参考 px；低于该值视为静止（不累计，防亚像素漂移）
     "max_dy_frac": 0.45,    # 单帧位移上限 = 网格视口高度 * 该比例
     "max_dx": 3.0,          # 参考 px；只允许近似纯垂直滚动，水平漂移超限视为异常
-    "phase_resp_min": 0.15, # 相位相关最低响应
+    "phase_resp_min": 0.08, # 相位相关最低响应（自实现归一化峰高度）
     "strip_score_min": 0.50,# 中间条带模板匹配最低归一化相关
     "agree_px": 4.0,        # 相位相关与条带模板位移的一致性阈值（参考 px）
     "thumb_change": 6.0,    # 相邻帧缩略图平均绝对差 > 该值且位移≈0 → 画面内容突变
@@ -624,8 +624,9 @@ def grid_scroll_feature(frame_bgr) -> Optional[dict]:
 def estimate_scroll_shift(prev_feat: Optional[dict], cur_feat: Optional[dict]) -> Optional[dict]:
     """双路估计两帧网格区域的垂直滚动位移（参考 px，新帧相对旧帧，向下为正）。
 
-    - 路 1：全网格特征图相位相关（Hanning 窗；OpenCV phaseCorrelate 存在恒定 0.5px
-      向下偏置，显式扣除），给出 dy/dx/响应；
+    - 路 1：全网格特征图相位相关（自实现确定性 FFT 相位相关 + 抛物线亚像素，
+      零位移严格返回 (0,0)，规避 cv2.phaseCorrelate 随图像尺寸变化的 0.5px 偏置），
+      给出 dy/dx/响应；
     - 路 2：中间横条带模板匹配（在限定水平范围内匹配，防横向错配），给出 dy/响应；
     - 有效路要求响应达标、|dx|<=3、|dy|<=视口高度*45%；
       两路都有效但 dy 差 >4px → 视为不可信返回 None；仅一路有效时采用该路。
@@ -642,11 +643,8 @@ def estimate_scroll_shift(prev_feat: Optional[dict], cur_feat: Optional[dict]) -
         max_dy = float(prev_feat.get("height_ref") or ROLE_GRID["viewport"][3]) \
             * float(GRID_SCROLL["max_dy_frac"])
         max_dx = float(GRID_SCROLL["max_dx"])
-        win = cv2.createHanningWindow((w, h), cv2.CV_32F)
-        (dx_s, dy_s), resp = cv2.phaseCorrelate(a, b, win)
-        dx_s = float(dx_s)
-        dy_s = float(dy_s) - 0.5  # 扣除 OpenCV 相位相关 0.5px 偏置
-        dx_p, dy_p, resp = dx_s / sy, dy_s / sy, float(resp)
+        (dx_s, dy_s), resp = phase_correlate(a, b)
+        dx_p, dy_p, resp = float(dx_s) / sy, float(dy_s) / sy, float(resp)
         valid_p = (resp >= GRID_SCROLL["phase_resp_min"]
                    and abs(dx_p) <= max_dx and abs(dy_p) <= max_dy)
         # 路 2：中间条带模板匹配（水平仅允许 ±max_dx，避免横向错配）

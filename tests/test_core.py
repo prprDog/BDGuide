@@ -643,6 +643,25 @@ class TestImmersion(unittest.TestCase):
         self.assertEqual(st, "ok")
         self.assertAlmostEqual(step, -28.0, delta=1.0)
         self.assertAlmostEqual(dy, -56.0, delta=1.5)
+        # 回归（2026-12-20）：真实客户区尺寸 1837x1037（特征 348x404）静止帧不得自动上飘
+        # （cv2.phaseCorrelate 在该尺寸下 0.5px 偏置落在 x 轴，旧代码扣 y 导致 dy≈-1.3px/帧）
+        Hr, Wr = 1037, 1837
+        rng_r = np.random.default_rng(11)
+        gray_r = cv2.GaussianBlur(rng_r.integers(0, 255, (Hr, Wr), dtype=np.uint8), (0, 0), 2.2)
+        frame_r = cv2.cvtColor(gray_r, cv2.COLOR_GRAY2BGR)
+        sig_r = rf.grid_frame_sig(frame_r)
+        for _ in range(6):
+            est_r = rf.estimate_scroll_shift(sig_r[0], rf.grid_frame_sig(frame_r)[0])
+            self.assertIsNotNone(est_r)
+            self.assertLess(abs(est_r["dy"]), 0.2)
+            self.assertLess(abs(est_r["dy_phase"]), 0.1)
+        tr_r = rf.RoleScrollTracker()
+        tr_r.reset(sig_r)
+        for _ in range(8):
+            st_r, dy_r, step_r = tr_r.update(rf.grid_frame_sig(frame_r))
+            self.assertEqual(st_r, "ok")
+            self.assertEqual(step_r, 0.0)
+        self.assertAlmostEqual(tr_r.dy, 0.0, delta=1e-9)
         # 水平大幅位移（非纯垂直滚动）→ 不可信
         shifted_x = np.roll(f0, 25, axis=1)
         self.assertIsNone(rf.estimate_scroll_shift(s0[0], rf.grid_frame_sig(shifted_x)[0]))
@@ -1228,6 +1247,25 @@ class TestTracker(unittest.TestCase):
         self.assertIsNotNone(lat, info)
         self.assertAlmostEqual(lat[1][1][0], base[1][1][0] + 8.0, delta=2.0)
         self.assertAlmostEqual(lat[1][1][1], base[1][1][1] - 6.0, delta=2.0)
+
+    def test_phase_correlate_deterministic(self):
+        """自实现相位相关：零位移严格 (0,0)（不受图像尺寸影响）；平移方向/亚像素正确。"""
+        import cv2
+        import numpy as np
+        from bd2guide import immersion as imm
+        for (h, w) in ((348, 404), (372, 414), (404, 634)):
+            rng = np.random.default_rng(5)
+            a = cv2.GaussianBlur(rng.random((h, w)).astype(np.float32), (0, 0), 1.2)
+            (dx, dy), resp = imm.phase_correlate(a, a.copy())
+            self.assertLess(abs(dx), 1e-3)
+            self.assertLess(abs(dy), 1e-3)
+            self.assertGreater(resp, 0.95)
+            # 内容向下 3px、向左 2px
+            b = np.roll(np.roll(a, 3, axis=0), -2, axis=1)
+            (dx, dy), resp = imm.phase_correlate(a, b)
+            self.assertAlmostEqual(dy, 3.0, delta=0.25)
+            self.assertAlmostEqual(dx, -2.0, delta=0.25)
+            self.assertGreater(resp, 0.5)
 
     def test_template_tracker_phase_fallback_for_big_jump(self):
         """帧间位移超过模板搜索半径（65px）：相位相关粗估平移 + 模板匹配兜底恢复。"""

@@ -464,6 +464,79 @@ def refine_lattice_template(gray, view: str, prior, templates: dict, *,
         return None, {"method": method, "reason": f"error: {exc}"}
 
 
+# --------------------------------------------------------------------------- #
+# 相位相关（自实现，确定性亚像素位移；避免 cv2.phaseCorrelate 随图像尺寸出现的 0.5px 偏置）
+# --------------------------------------------------------------------------- #
+
+_PHASE_WINDOWS: dict[tuple[int, int], object] = {}
+
+
+def _hanning_window(w: int, h: int):
+    import cv2
+    key = (int(w), int(h))
+    win = _PHASE_WINDOWS.get(key)
+    if win is None:
+        win = cv2.createHanningWindow((key[0], key[1]), cv2.CV_32F)
+        if len(_PHASE_WINDOWS) >= 8:
+            _PHASE_WINDOWS.clear()
+        _PHASE_WINDOWS[key] = win
+    return win
+
+
+def phase_correlate(a, b):
+    """确定性相位相关：返回 ((dx, dy), response)。
+
+    - a/b：同形状二维灰度图（float32 优先）；dx/dy 为 b 相对 a 的平移（像素，
+      正 dy = 内容向下，正 dx = 内容向右，与模板匹配方向一致），抛物线亚像素插值；
+    - response：归一化互相关峰高度（0~1），用于可信度阈值；
+    - 用 cv2.dft/idft 自己算互功率谱（conj(A)*B 后单位化），复现同一输入零位移时
+      精确得到 (0.0, 0.0)，不再依赖 cv2.phaseCorrelate 那个随尺寸变化轴向的 0.5px 偏置。
+    """
+    try:
+        import cv2
+        A0 = np.asarray(a, dtype=np.float32)
+        B0 = np.asarray(b, dtype=np.float32)
+        if A0.ndim != 2 or A0.shape != B0.shape or A0.shape[0] < 4 or A0.shape[1] < 4:
+            return (0.0, 0.0), 0.0
+        h, w = A0.shape
+        win = _hanning_window(w, h)
+        fa = cv2.dft(np.ascontiguousarray(A0 * win), flags=cv2.DFT_COMPLEX_OUTPUT)
+        fb = cv2.dft(np.ascontiguousarray(B0 * win), flags=cv2.DFT_COMPLEX_OUTPUT)
+        ar, ai = fa[..., 0], fa[..., 1]
+        br, bi = fb[..., 0], fb[..., 1]
+        cr = ar * br + ai * bi       # conj(A) * B 实部
+        ci = ar * bi - ai * br       # conj(A) * B 虚部
+        mag = np.maximum(np.sqrt(cr * cr + ci * ci), 1e-9)
+        cr = (cr / mag).astype(np.float32)
+        ci = (ci / mag).astype(np.float32)
+        corr = cv2.idft(np.ascontiguousarray(np.dstack([cr, ci])),
+                        flags=cv2.DFT_SCALE | cv2.DFT_REAL_OUTPUT)
+        if corr.ndim == 3:
+            corr = corr[..., 0]
+        idx = int(np.argmax(corr))
+        py, px = divmod(idx, w)
+        peak = float(corr[py, px])
+        lval = float(corr[py, (px - 1) % w])
+        rval = float(corr[py, (px + 1) % w])
+        uval = float(corr[(py - 1) % h, px])
+        dval = float(corr[(py + 1) % h, px])
+        denx = lval - 2.0 * peak + rval
+        deny = uval - 2.0 * peak + dval
+        sx = 0.5 * (lval - rval) / denx if abs(denx) > 1e-12 else 0.0
+        sy = 0.5 * (uval - dval) / deny if abs(deny) > 1e-12 else 0.0
+        sx = max(-0.5, min(0.5, float(sx)))
+        sy = max(-0.5, min(0.5, float(sy)))
+        dx = float(px) + sx
+        dy = float(py) + sy
+        if dx > w / 2.0:
+            dx -= w
+        if dy > h / 2.0:
+            dy -= h
+        return (dx, dy), float(max(0.0, min(1.0, peak)))
+    except Exception:
+        return (0.0, 0.0), 0.0
+
+
 def _roi_gray_small(gray):
     """战场区域（避开固定 UI）灰度缩小一半，用于相位相关粗估整帧平移。"""
     try:
@@ -517,7 +590,7 @@ class GridTrackState:
     _ANCHOR_PERIOD = 4            # 每 N 次 track 做一次默认机位锚点校验（约 0.3s）
     _PHASE_SEARCH_REF = 14.0      # 相位预测后的模板精修搜索半径（预测准确时只需小范围）
     _PHASE_MAX_DISP = 25.0        # 相对相位预测位置的单应拟合平均偏差上限
-    _PHASE_RESP_MIN = 0.12        # 帧间相位相关最低响应
+    _PHASE_RESP_MIN = 0.05        # 帧间相位相关最低响应（自实现归一化峰高度）
     _PHASE_STEP_MAX = 180.0       # 单帧相位预测平移上限（参考 px）
     _TEMPLATE_MAX_DISP = 25.0     # 无相位时直接模板匹配的平均位移上限（< 半格距）
     _VERIFY_SCORE_MIN = 0.45      # 大位移相位引导结果用帧间纹理模板复核的最低分
@@ -687,20 +760,16 @@ class GridTrackState:
             info: dict = {"reason": "lost"}
             method = ""
 
-            # 帧间相位相关（Hanning 窗 + 扣 0.5px y 偏置）：整帧平移预测
+            # 帧间相位相关（自实现确定性亚像素，无 cv2.phaseCorrelate 0.5px 偏置）：整帧平移预测
             phase = None
             if cur is not None and prev_small is not None and small is not None \
                     and prev_small.shape == small.shape:
                 try:
                     H, W = gray.shape[:2]
-                    sh, sw = small.shape[:2]
-                    win = cv2.createHanningWindow((sw, sh), cv2.CV_32F)
-                    (pdx, pdy), presp = cv2.phaseCorrelate(prev_small, small, win)
-                    pdx = float(pdx)
-                    pdy = float(pdy) - 0.5  # OpenCV phaseCorrelate y 向 0.5px 恒定偏置
+                    (pdx, pdy), presp = phase_correlate(prev_small, small)
                     # _roi_gray_small 已缩小 0.5x
-                    dxr = pdx * 2.0 * REF_W / max(1, W)
-                    dyr = pdy * 2.0 * REF_H / max(1, H)
+                    dxr = float(pdx) * 2.0 * REF_W / max(1, W)
+                    dyr = float(pdy) * 2.0 * REF_H / max(1, H)
                     if float(presp) >= self._PHASE_RESP_MIN \
                             and abs(dxr) <= self._PHASE_STEP_MAX \
                             and abs(dyr) <= self._PHASE_STEP_MAX:
